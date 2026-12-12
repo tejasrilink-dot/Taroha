@@ -1,6 +1,11 @@
 import { useCallback, useEffect, useState, type FormEvent } from 'react';
 import { AlertCircle, CheckCircle2, Clock3, LoaderCircle, Upload, X } from 'lucide-react';
 import { supabase } from '@/lib/supabase';
+import {
+  compareWorkflowEmailEventTimestamps,
+  getUnresolvedWorkflowEmailEvents,
+  type WorkflowEmailDeliveryEvent,
+} from '@/lib/emailDeliveryStatus';
 import type { BookingRecord } from '@/types';
 
 type PaymentDetails = {
@@ -136,6 +141,31 @@ const slotFormatter = new Intl.DateTimeFormat('en-IN', {
 
 function slotTime(value: string) {
   return slotFormatter.format(new Date(value));
+}
+
+function emailEventPageFilter(
+  cursor: Pick<WorkflowEmailDeliveryEvent, 'created_at' | 'id'> | null,
+  upperBound: Pick<WorkflowEmailDeliveryEvent, 'created_at' | 'id'>,
+) {
+  const upperTime = upperBound.created_at;
+  if (!cursor) {
+    return `created_at.lt.${upperTime},and(created_at.eq.${upperTime},id.lte.${upperBound.id})`;
+  }
+
+  const cursorTime = cursor.created_at;
+  const timestampComparison = compareWorkflowEmailEventTimestamps(cursorTime, upperTime);
+  if (timestampComparison === null) {
+    throw new Error('Email event history contains an invalid timestamp.');
+  }
+  if (timestampComparison === 0) {
+    return `and(created_at.eq.${upperTime},id.gt.${cursor.id},id.lte.${upperBound.id})`;
+  }
+
+  return [
+    `and(created_at.eq.${cursorTime},id.gt.${cursor.id})`,
+    `and(created_at.gt.${cursorTime},created_at.lt.${upperTime})`,
+    `and(created_at.eq.${upperTime},id.lte.${upperBound.id})`,
+  ].join(',');
 }
 
 export function BookingPaymentPage({ token, onReturnHome }: { token: string; onReturnHome: () => void }) {
@@ -423,27 +453,95 @@ export function PaymentSettingsAdmin() {
 }
 
 export function EmailDeliveryFailures({ refreshKey }: { refreshKey: number }) {
-  const [failures, setFailures] = useState<Array<{ id: string; event_type: string; status: string; last_error: string | null; created_at: string }>>([]);
+  const [failures, setFailures] = useState<WorkflowEmailDeliveryEvent[]>([]);
+  const [loading, setLoading] = useState(true);
   const [error, setError] = useState('');
   useEffect(() => {
     let active = true;
+    setLoading(true);
+    setError('');
     const load = async () => {
-      const { data, error: queryError } = await supabase
-        .from('workflow_email_events')
-        .select('id, event_type, status, last_error, created_at')
-        .in('status', ['failed', 'pending'])
-        .order('created_at', { ascending: false })
-        .limit(10);
-      if (!active) return;
-      setError(queryError ? queryError.message : '');
-      setFailures(queryError ? [] : (data ?? []));
+      const events: WorkflowEmailDeliveryEvent[] = [];
+      const pageSize = 500;
+      try {
+        const { data: newestEvent, error: newestEventError } = await supabase
+          .from('workflow_email_events')
+          .select('created_at, id')
+          .order('created_at', { ascending: false })
+          .order('id', { ascending: false })
+          .limit(1)
+          .maybeSingle();
+        if (newestEventError) throw newestEventError;
+        if (!active) return;
+        if (!newestEvent) {
+          setFailures([]);
+          return;
+        }
+
+        let cursor: Pick<WorkflowEmailDeliveryEvent, 'created_at' | 'id'> | null = null;
+        while (true) {
+          let query = supabase
+            .from('workflow_email_events')
+            .select('id, booking_id, payment_id, event_type, status, last_error, created_at, delivered_at')
+            .lte('created_at', newestEvent.created_at)
+            .order('created_at', { ascending: true })
+            .order('id', { ascending: true })
+            .limit(pageSize);
+          query = query.or(emailEventPageFilter(cursor, newestEvent));
+          const { data, error: queryError } = await query;
+          if (queryError) throw queryError;
+          if (!active) return;
+          const page = data ?? [];
+          if (!page.length) break;
+          const lastEvent = page[page.length - 1];
+          const upperComparison = compareWorkflowEmailEventTimestamps(
+            lastEvent.created_at,
+            newestEvent.created_at,
+          );
+          if (upperComparison === null) {
+            throw new Error('Email event history contains an invalid timestamp.');
+          }
+          if (
+            upperComparison > 0
+            || (upperComparison === 0 && lastEvent.id > newestEvent.id)
+          ) {
+            throw new Error('Email event history pagination exceeded its starting boundary.');
+          }
+          if (cursor) {
+            const timestampComparison = compareWorkflowEmailEventTimestamps(
+              lastEvent.created_at,
+              cursor.created_at,
+            );
+            if (
+              timestampComparison === null
+              || timestampComparison < 0
+              || (timestampComparison === 0 && lastEvent.id <= cursor.id)
+            ) {
+              throw new Error('Email event history pagination did not advance.');
+            }
+          }
+          events.push(...page);
+          if (page.length < pageSize) break;
+          cursor = { created_at: lastEvent.created_at, id: lastEvent.id };
+        }
+        setFailures(getUnresolvedWorkflowEmailEvents(events));
+      } catch (loadError) {
+        if (active) {
+          setError(messageOf(loadError, 'Email delivery status could not be loaded.'));
+          setFailures([]);
+        }
+      } finally {
+        if (active) setLoading(false);
+      }
     };
     void load();
     return () => { active = false; };
   }, [refreshKey]);
-  if (!failures.length && !error) return null;
+  if (loading) return <section className="email-delivery-alert" role="status"><strong>Checking email delivery status…</strong></section>;
+  if (error) return <section className="email-delivery-alert" role="alert"><strong>Email delivery status unavailable</strong><p>{error}</p></section>;
+  if (!failures.length) return null;
   return <section className="email-delivery-alert" role="status">
     <strong>Email delivery needs attention</strong>
-    {error ? <p>Delivery failures could not be loaded: {error}</p> : failures.map(item => <p key={item.id}>{item.event_type.replace(/_/g, ' ')} ({item.status}): {item.last_error ?? (item.status === 'pending' ? 'Delivery was interrupted and needs review.' : 'Email delivery failed.')}</p>)}
+    {failures.map(item => <p key={item.id}>Booking {item.booking_id} · {item.event_type.replace(/_/g, ' ')} ({item.status}): {item.last_error ?? (item.status === 'pending' ? 'Delivery is still pending.' : 'Email delivery failed.')}</p>)}
   </section>;
 }
