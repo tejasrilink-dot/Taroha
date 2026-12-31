@@ -402,3 +402,11 @@ em { font-style: italic; }
 @media (max-width: 560px) {
   .about-page-hero { padding-top: 60px; padding-bottom: 45px; }
 }
+
+.founder-copy-paragraphs p { margin: 0 0 16px; color: var(--muted); line-height: 1.75; }
+.founder-copy-paragraphs p:last-child { margin-bottom: 0; }
+.founder-intro-copy { max-width: 500px; margin-top: 20px; }
+.founder-intro-copy p:first-child { color: var(--navy); font-family: 'Playfair Display', Georgia, serif; font-size: 21px; line-height: 1.45; }
+.founder-story-copy { max-width: 780px; margin-top: 24px; }
+.story-columns .founder-copy-paragraphs { margin-top: 14px; }
+.founder-message span { margin-top: 12px; }
