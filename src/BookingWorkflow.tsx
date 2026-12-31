@@ -484,7 +484,28 @@ export function EmailDeliveryFailures({ refreshKey }: { refreshKey: number }) {
   const [loading, setLoading] = useState(true);
   const [error, setError] = useState('');
   const [reloadKey, setReloadKey] = useState(0);
+  const [dismissedIds, setDismissedIds] = useState<Set<string>>(() => {
+    try {
+      const stored = window.localStorage.getItem('taroha.dismissed-email-failures');
+      const parsed: unknown = stored ? JSON.parse(stored) : [];
+      return new Set(Array.isArray(parsed) ? parsed.filter((id): id is string => typeof id === 'string') : []);
+    } catch {
+      return new Set();
+    }
+  });
   const refreshStatus = useCallback(() => setReloadKey(value => value + 1), []);
+  const dismissFailure = useCallback((id: string) => {
+    setDismissedIds(current => {
+      const next = new Set(current);
+      next.add(id);
+      try {
+        window.localStorage.setItem('taroha.dismissed-email-failures', JSON.stringify([...next]));
+      } catch {
+        // Keep dismissal available for this session when browser storage is unavailable.
+      }
+      return next;
+    });
+  }, []);
   useEffect(() => {
     window.addEventListener('focus', refreshStatus);
     return () => window.removeEventListener('focus', refreshStatus);
@@ -575,11 +596,15 @@ export function EmailDeliveryFailures({ refreshKey }: { refreshKey: number }) {
     <div><strong>Email delivery status unavailable</strong><p>{error}</p></div>
     <button type="button" onClick={refreshStatus}>Refresh status</button>
   </section>;
-  if (!failures.length) return null;
+  const visibleFailures = failures.filter(item => !dismissedIds.has(item.id));
+  if (!visibleFailures.length) return null;
   return <section className="email-delivery-alert" role="status">
     <div>
       <strong>Email delivery needs attention</strong>
-      {failures.map(item => <p key={item.id}>Booking {item.booking_id} · {item.event_type.replace(/_/g, ' ')} ({item.status}): {item.last_error ?? (item.status === 'pending' ? 'Delivery is still pending.' : 'Email delivery failed.')}</p>)}
+      {visibleFailures.map(item => <div className="email-delivery-row" key={item.id}>
+        <p>Booking {item.booking_id} · {item.event_type.replace(/_/g, ' ')} ({item.status}): {item.last_error ?? (item.status === 'pending' ? 'Delivery is still pending.' : 'Email delivery failed.')}</p>
+        <button type="button" aria-label={`Dismiss email delivery warning for booking ${item.booking_id}`} onClick={() => dismissFailure(item.id)}>Dismiss</button>
+      </div>)}
     </div>
     <button type="button" onClick={refreshStatus}>Refresh status</button>
   </section>;

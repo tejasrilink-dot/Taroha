@@ -333,6 +333,8 @@ em { font-style: italic; }
 .workflow-notice { margin: 0 24px 12px; }
 .email-delivery-alert { display: flex; align-items: flex-start; justify-content: space-between; gap: 16px; margin-bottom: 18px; padding: 14px 18px; background: #fff1e9; color: #784b37; }
 .email-delivery-alert p { margin: 8px 0 0; font-size: 12px; overflow-wrap: anywhere; }
+.email-delivery-row { display: flex; align-items: flex-start; gap: 12px; }
+.email-delivery-row p { flex: 1; }
 .email-delivery-alert button { flex: none; border: 0; border-bottom: 1px solid currentColor; padding: 3px 0; background: transparent; color: inherit; font-size: 10px; cursor: pointer; }
 .legacy-manual-confirm { background: #6a5a4a !important; }
 .status-pending_approval, .status-payment_submitted { background: #e8e6df; color: #594f43; }
