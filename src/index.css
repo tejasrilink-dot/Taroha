@@ -410,3 +410,14 @@ em { font-style: italic; }
 .founder-story-copy { max-width: 780px; margin-top: 24px; }
 .story-columns .founder-copy-paragraphs { margin-top: 14px; }
 .founder-message span { margin-top: 12px; }
+
+@media (max-width: 860px) {
+  .founder-story { grid-template-columns: 36px minmax(0, 1fr); gap: 22px; padding-bottom: 90px; }
+  .story-columns { gap: 34px; margin-top: 46px; }
+  .founder-story .founder-copy-paragraphs p { font-size: 13px; line-height: 1.65; margin-bottom: 12px; }
+}
+
+@media (max-width: 560px) {
+  .founder-story { padding-bottom: 72px; }
+  .story-columns { gap: 25px; margin-top: 38px; }
+}
