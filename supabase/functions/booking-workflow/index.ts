@@ -465,21 +465,26 @@ Deno.serve(async (request) => {
     if (action === 'admin_verify_payment') {
       const paymentId = requireText(body.payment_id, 'Payment ID', 80);
       const { data: payment, error: paymentError } = await admin
-        .from('payments').select('booking_id').eq('id', paymentId).single();
+        .from('payments').select('booking_id, status').eq('id', paymentId).single();
       if (paymentError) throw new Error(`Payment could not be loaded: ${paymentError.message}`);
-      const { data, error } = await admin.rpc('admin_verify_booking_payment', { p_payment_id: paymentId });
-      if (error) throw new Error(error.message);
-      const verification = Array.isArray(data) ? data[0] : data;
-      if (!isRecord(verification) || verification.booking_id !== payment.booking_id || !isString(verification.reference_id)
-        || !isString(verification.customer_email)) {
-        throw new Error('Payment was verified, but its confirmation details could not be loaded. Refresh the booking.');
+      if (payment.status === 'submitted') {
+        const { error } = await admin.rpc('admin_verify_booking_payment', { p_payment_id: paymentId });
+        if (error) {
+          // Another admin may have completed verification after the first read.
+          // Recheck before returning a failure so retries stay safe and idempotent.
+          const { data: latestPayment, error: latestPaymentError } = await admin
+            .from('payments').select('status').eq('id', paymentId).single();
+          if (latestPaymentError || latestPayment?.status !== 'verified') throw new Error(error.message);
+        }
+      } else if (payment.status !== 'verified') {
+        throw new Error('This payment is no longer awaiting verification. Refresh the booking to see its current status.');
       }
       const { data: booking, error: bookingError } = await admin
         .from('bookings')
         .select('id, reference_id, customer_name, customer_email, selected_date, topic_ids, services(name, slug), appointment_slots(starts_at, ends_at), booking_line_items(reading_order, guidance_topics(name), services(name, slug), appointment_slots(starts_at, ends_at))')
         .eq('id', payment.booking_id).single();
       if (bookingError) {
-        return jsonResponse(200, { ok: true, email_sent: false, email_error: `Payment was verified, but confirmation email details could not be loaded: ${bookingError.message}` });
+        return jsonResponse(200, { ok: true, email_sent: false, email_error: `Payment is verified and the booking is confirmed. Confirmation email details could not be loaded: ${bookingError.message}` });
       }
       const lineItems = (Array.isArray(booking.booking_line_items) ? booking.booking_line_items : [])
         .filter(isRecord)

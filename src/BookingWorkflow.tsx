@@ -393,7 +393,7 @@ export function BookingWorkflowModal({
           </> : payment ? <p>Payment proof is unavailable.</p> : <p>No submitted payment is awaiting review.</p>}
       </div>}
       {error && <p className="form-error" role="alert"><AlertCircle size={15} /> {error}</p>}
-      {emailWarning && <p className="workflow-email-warning" role="alert"><AlertCircle size={15} /> The database change succeeded, but the email failed: {emailWarning}. Review the email delivery log and retry the customer update.</p>}
+      {emailWarning && <p className="workflow-email-warning" role="alert"><AlertCircle size={15} /> Payment was verified, but the follow-up needs attention: {emailWarning}. Refresh the booking to see its latest status.</p>}
       <div className="workflow-modal-actions">
         <button type="button" className="button button-secondary" onClick={onClose} disabled={saving}>Close</button>
         <button type="button" className="button button-dark" disabled={saving || loading || (mode === 'review_payment' && !payment)}
