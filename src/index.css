@@ -390,3 +390,15 @@ em { font-style: italic; }
   .review-modal { padding: 34px 22px; }
   .review-modal h2 { font-size: 32px; }
 }
+
+.about-page-hero { padding-top: 100px; padding-bottom: 82px; }
+.about-editorial { padding-bottom: 95px; }
+.about-band { padding-top: 90px; padding-bottom: 90px; }
+@media (max-width: 860px) {
+  .about-page-hero { padding-top: 68px; padding-bottom: 52px; }
+  .about-editorial { padding-bottom: 76px; }
+  .about-band { padding: 75px 0; }
+}
+@media (max-width: 560px) {
+  .about-page-hero { padding-top: 60px; padding-bottom: 45px; }
+}
