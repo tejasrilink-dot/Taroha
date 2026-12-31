@@ -49,12 +49,12 @@ Phase 3 — Booking approval and payment workflow
 Phase 4 — Payment and email configuration
 - DONE
    Save the supplied UPI ID and upload the original PhonePe QR through the existing payment settings; the original PNG is unchanged and its storage path is configured.
-- BLOCKED
-   Configure the Resend API key and verified sender; the existing approval, payment, rejection and confirmation email templates are implemented. The API key and a verified sender email are still required.
-- BLOCKED
-   Set PUBLIC_SITE_URL, RESEND_API_KEY and RESEND_FROM_EMAIL in Supabase Edge Function secrets. No custom secrets are configured; Supabase provides its project environment values automatically. Never put the service-role key in the frontend or share it in chat.
-- BLOCKED
-   Deploy booking-workflow; 20261122190000_private_payment_settings.sql is already applied and its RLS policies are verified. CLI deployment needs a Supabase access token with function-write permission.
+- DONE
+   Approval, payment, rejection and confirmation emails are routed through the Gmail Apps Script gateway.
+- DONE
+   Configure PUBLIC_SITE_URL for payment links and keep GMAIL_GATEWAY_URL and GMAIL_GATEWAY_SECRET in Supabase Edge Function secrets. Never put secret values in the frontend or source files.
+- DONE
+   Deploy booking-workflow and configure the Vercel frontend. 20261122190000_private_payment_settings.sql is applied and verified; the deployed frontend now reaches the Edge Function and invalid payment tokens are rejected.
 - BLOCKED
    Run the customer approval, payment submission/rejection and payment confirmation email tests after configuration and deployment.
 Phase 5 — Admin dashboard
@@ -90,3 +90,16 @@ Phase 7 — Final launch
    Check production build and deployment.
 - Pending
    Final security and production readiness check.
+
+Offer campaign
+- Apply `supabase/migrations/20261223221500_manage_simple_offers.sql` before deploying the updated frontend and `booking-workflow` Edge Function.
+- Use Admin → Manage Offer to set one coupon code, its 1–99% discount, and active status. Only Detailed Voice Reading and Live Call Session line items are discounted.
+- The initial campaign permits 20 verified payment redemptions, with one redemption per normalized customer email. The limit is fixed in the database.
+- Payments continue through the existing manual UPI flow. The discounted total is shown in payment instructions and must match the amount verified by an administrator.
+- The payment page also opens a UPI app with the backend-calculated final amount prefilled. This remains manual UPI payment and verification; there is no automated payment-gateway integration.
+
+Customer experiences and contact email
+- Apply `supabase/migrations/20261223230000_publish_reviews_and_update_contact.sql` before deploying the updated frontend and `booking-workflow` Edge Function.
+- New reviews require publication consent and valid name/review lengths, publish immediately, and can only be deleted by an authenticated Taroha administrator. The database retains legacy pending/rejected records; valid consented pending reviews are published by the migration.
+- The official email is `taroha.official@gmail.com` in the website footer/contact page and booking notification templates.
+- The supplied reader photograph is stored at `public/images/taroha-reader.jpeg`. The migration fills the existing `founder.portrait` field with `/images/taroha-reader.jpeg` only when that field is blank; any existing portrait URL is preserved.

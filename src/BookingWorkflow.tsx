@@ -10,6 +10,9 @@ import type { BookingRecord } from '@/types';
 
 type PaymentDetails = {
   reference_id: string;
+  original_total_amount: number;
+  discount_amount: number;
+  offer_code: string | null;
   total_amount: number;
   booking_status: string;
   payment_status: string;
@@ -70,6 +73,9 @@ function messageOf(error: unknown, fallback: string) {
 
 function parsePaymentDetails(value: Record<string, unknown>): PaymentDetails | null {
   if (typeof value.reference_id !== 'string'
+    || !Number.isFinite(Number(value.original_total_amount))
+    || !Number.isFinite(Number(value.discount_amount))
+    || (value.offer_code !== null && typeof value.offer_code !== 'string')
     || !Number.isFinite(Number(value.total_amount))
     || typeof value.booking_status !== 'string'
     || typeof value.payment_status !== 'string'
@@ -108,6 +114,9 @@ function parsePaymentDetails(value: Record<string, unknown>): PaymentDetails | n
   }
   return {
     reference_id: value.reference_id,
+    original_total_amount: Number(value.original_total_amount),
+    discount_amount: Number(value.discount_amount),
+    offer_code: typeof value.offer_code === 'string' ? value.offer_code : null,
     total_amount: Number(value.total_amount),
     booking_status: value.booking_status,
     payment_status: value.payment_status,
@@ -141,6 +150,18 @@ const slotFormatter = new Intl.DateTimeFormat('en-IN', {
 
 function slotTime(value: string) {
   return slotFormatter.format(new Date(value));
+}
+
+function upiPaymentLink(details: PaymentDetails) {
+  if (!details.upi_id) return '';
+  const params = new URLSearchParams({
+    pa: details.upi_id,
+    pn: details.payee_name || 'Taroha',
+    am: Number(details.total_amount).toFixed(2),
+    cu: 'INR',
+    tn: `Taroha booking ${details.reference_id}`,
+  });
+  return `upi://pay?${params.toString()}`;
 }
 
 function emailEventPageFilter(
@@ -253,7 +274,11 @@ export function BookingPaymentPage({ token, onReturnHome }: { token: string; onR
                 <b>{money(Number(reading.price ?? 0))}</b>
               </article>)}
               {details.addons.map((addon, index) => <div className="payment-order-addon" key={`${addon.name}-${index}`}><span>{addon.name ?? 'Add-on'}</span><b>{money(Number(addon.price ?? 0))}</b></div>)}
-              <div className="payment-grand-total"><span>Combined total</span><strong>{money(Number(details.total_amount))}</strong></div>
+              {details.discount_amount > 0 && <>
+                <div className="payment-order-addon"><span>Original total</span><b>{money(details.original_total_amount)}</b></div>
+                <div className="payment-order-addon"><span>Offer{details.offer_code ? ` · ${details.offer_code}` : ''}</span><b>−{money(details.discount_amount)}</b></div>
+              </>}
+              <div className="payment-grand-total"><span>Final payable amount</span><strong>{money(Number(details.total_amount))}</strong></div>
             </div>
             {details.payment_status === 'paid' || details.booking_status === 'confirmed'
               ? <div className="payment-status success"><CheckCircle2 size={20} /><span>Your payment is verified and booking is confirmed.</span></div>
@@ -265,6 +290,8 @@ export function BookingPaymentPage({ token, onReturnHome }: { token: string; onR
                   {details.upi_id
                     ? <div className="upi-details"><span>UPI ID</span><strong>{details.upi_id}</strong>{details.payee_name && <small>Payee: {details.payee_name}</small>}</div>
                     : <p className="payment-config-warning">UPI instructions have not been configured yet. Please contact Taroha before making a payment.</p>}
+                  {details.upi_id && <a className="button button-dark upi-pay-link" href={upiPaymentLink(details)}>Pay {money(Number(details.total_amount))} in a UPI app</a>}
+                  {details.upi_id && <p className="payment-privacy-note">The UPI app will open with the final payable amount prefilled. Please confirm the amount before paying.</p>}
                   <label>UTR or transaction reference<input required minLength={6} maxLength={100} value={utr} onChange={event => setUtr(event.target.value)} placeholder="Enter your UPI transaction reference" /></label>
                   <label className="proof-upload">Payment screenshot<input required type="file" accept="image/jpeg,image/png,image/webp" onChange={event => setProof(event.target.files?.[0] ?? null)} /><span><Upload size={15} />{proof ? proof.name : 'Choose JPG, PNG, or WebP (up to 5 MB)'}</span></label>
                   <p className="payment-privacy-note">Your screenshot is stored in private storage and visible only to Taroha administrators.</p>
@@ -444,7 +471,7 @@ export function PaymentSettingsAdmin() {
           <label>Payee name<input value={payeeName} onChange={event => setPayeeName(event.target.value)} maxLength={120} placeholder="Business account name" /></label>
           <label>Payment deadline (hours)<input type="number" min={1} max={720} step={1} required value={expiryHours} onChange={event => setExpiryHours(event.target.value)} /></label>
           <label className="proof-upload">UPI QR image<input type="file" accept="image/jpeg,image/png,image/webp" onChange={event => setQrFile(event.target.files?.[0] ?? null)} /><span><Upload size={15} />{qrFile ? qrFile.name : 'Optional JPG, PNG, or WebP up to 5 MB'}</span></label>
-          <p className="payment-privacy-note">Screenshots and QR images are held in a private bucket. Never enter Resend, Supabase service-role, or other secret keys here.</p>
+          <p className="payment-privacy-note">Screenshots and QR images are held in a private bucket. Never enter email gateway, Supabase service-role, or other secret keys here.</p>
           {feedback && <p className={feedback.type === 'success' ? 'form-message' : 'form-error'} role={feedback.type === 'success' ? 'status' : 'alert'}>{feedback.text}</p>}
           <button type="submit" className="button button-dark" disabled={saving}>{saving ? 'Saving…' : 'Save payment settings'}</button>
         </form>}
@@ -456,6 +483,12 @@ export function EmailDeliveryFailures({ refreshKey }: { refreshKey: number }) {
   const [failures, setFailures] = useState<WorkflowEmailDeliveryEvent[]>([]);
   const [loading, setLoading] = useState(true);
   const [error, setError] = useState('');
+  const [reloadKey, setReloadKey] = useState(0);
+  const refreshStatus = useCallback(() => setReloadKey(value => value + 1), []);
+  useEffect(() => {
+    window.addEventListener('focus', refreshStatus);
+    return () => window.removeEventListener('focus', refreshStatus);
+  }, [refreshStatus]);
   useEffect(() => {
     let active = true;
     setLoading(true);
@@ -536,12 +569,18 @@ export function EmailDeliveryFailures({ refreshKey }: { refreshKey: number }) {
     };
     void load();
     return () => { active = false; };
-  }, [refreshKey]);
+  }, [refreshKey, reloadKey]);
   if (loading) return <section className="email-delivery-alert" role="status"><strong>Checking email delivery status…</strong></section>;
-  if (error) return <section className="email-delivery-alert" role="alert"><strong>Email delivery status unavailable</strong><p>{error}</p></section>;
+  if (error) return <section className="email-delivery-alert" role="alert">
+    <div><strong>Email delivery status unavailable</strong><p>{error}</p></div>
+    <button type="button" onClick={refreshStatus}>Refresh status</button>
+  </section>;
   if (!failures.length) return null;
   return <section className="email-delivery-alert" role="status">
-    <strong>Email delivery needs attention</strong>
-    {failures.map(item => <p key={item.id}>Booking {item.booking_id} · {item.event_type.replace(/_/g, ' ')} ({item.status}): {item.last_error ?? (item.status === 'pending' ? 'Delivery is still pending.' : 'Email delivery failed.')}</p>)}
+    <div>
+      <strong>Email delivery needs attention</strong>
+      {failures.map(item => <p key={item.id}>Booking {item.booking_id} · {item.event_type.replace(/_/g, ' ')} ({item.status}): {item.last_error ?? (item.status === 'pending' ? 'Delivery is still pending.' : 'Email delivery failed.')}</p>)}
+    </div>
+    <button type="button" onClick={refreshStatus}>Refresh status</button>
   </section>;
 }

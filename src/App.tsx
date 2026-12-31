@@ -13,9 +13,9 @@ import {
   CircleDollarSign,
   CircleUserRound,
   Clock3,
+  Copy,
   ExternalLink,
   Filter,
-  Heart,
   Instagram,
   LayoutDashboard,
   LoaderCircle,
@@ -81,6 +81,8 @@ function mergePublishedContent(rows: WebsiteContentRow[]) {
   const home = section('home');
   const about = section('about');
   const founder = section('founder');
+  const savedFounderName = text(founder, 'name', fallbackContent.founder.name);
+  const founderName = savedFounderName === 'Your reader’s name' ? fallbackContent.founder.name : savedFounderName;
   const policies = section('policies');
   const footer = section('footer');
   return {
@@ -99,14 +101,14 @@ function mergePublishedContent(rows: WebsiteContentRow[]) {
         principles: textList(about, 'principles', fallbackContent.about.principles),
       },
       founder: {
-        name: text(founder, 'name', fallbackContent.founder.name),
+        name: founderName,
         intro: text(founder, 'intro', fallbackContent.founder.intro),
         story: text(founder, 'story', fallbackContent.founder.story),
         journey: text(founder, 'journey', fallbackContent.founder.journey),
         philosophy: text(founder, 'philosophy', fallbackContent.founder.philosophy),
         expect: text(founder, 'expect', fallbackContent.founder.expect),
         message: text(founder, 'message', fallbackContent.founder.message),
-        portrait: text(founder, 'portrait', fallbackContent.founder.portrait),
+        portrait: text(founder, 'portrait', fallbackContent.founder.portrait) || fallbackContent.founder.portrait,
       },
       policies: { items: textList(policies, 'items', fallbackContent.policies.items) },
       footer: {
@@ -155,11 +157,22 @@ type BookingReceiptReading = {
 type BookingReceiptAddon = { name: string; price: number };
 type BookingReceipt = {
   reference_id: string;
+  original_total_amount: number;
+  discount_amount: number;
+  offer_code: string | null;
   total_amount: number;
   payment_status: string;
   selected_date: string;
   readings: BookingReceiptReading[];
   addons: BookingReceiptAddon[];
+};
+
+type OfferQuote = {
+  original_amount: number;
+  discount_amount: number;
+  final_amount: number;
+  coupon_code: string;
+  discount_percentage: number;
 };
 
 type AdminBookingRecord = WorkflowBooking & {
@@ -189,7 +202,17 @@ function parseBookingReceipt(value: unknown): Omit<BookingReceipt, 'reference_id
     if (!isRecord(entry) || typeof entry.name !== 'string' || !Number.isFinite(Number(entry.price))) return null;
     addons.push({ name: entry.name, price: Number(entry.price) });
   }
-  return { selected_date: value.selected_date, readings, addons };
+  if (!Number.isFinite(Number(value.original_total_amount))
+    || !Number.isFinite(Number(value.discount_amount))
+    || (value.offer_code !== null && typeof value.offer_code !== 'string')) return null;
+  return {
+    selected_date: value.selected_date,
+    original_total_amount: Number(value.original_total_amount),
+    discount_amount: Number(value.discount_amount),
+    offer_code: typeof value.offer_code === 'string' ? value.offer_code : null,
+    readings,
+    addons,
+  };
 }
 
 type AvailabilityCapacities = Pick<AvailabilityDay, 'written_capacity' | 'voice_capacity' | 'detailed_voice_capacity'>;
@@ -306,20 +329,83 @@ function Header({ page, navigate }: { page: Page; navigate: (page: Page) => void
 }
 
 function Footer({ navigate, content }: { navigate: (page: Page) => void; content: SiteContent }) {
-  return <footer className="site-footer"><div className="footer-main"><div className="footer-brand"><Logo /><p>{content.footer.intro}</p><button className="instagram-link" onClick={() => window.open('https://www.instagram.com/taroha.official', '_blank', 'noopener,noreferrer')}><Instagram size={16} /> @taroha.official</button></div><div className="footer-links"><div><p className="footer-label">Explore</p>{navItems.slice(0, 5).map(item => <button key={item.page} onClick={() => navigate(item.page)}>{item.label}</button>)}</div><div><p className="footer-label">Begin here</p>{navItems.slice(5).map(item => <button key={item.page} onClick={() => navigate(item.page)}>{item.label}</button>)}<button onClick={() => navigate('admin')}><LockKeyhole size={13} /> Admin sign in</button></div></div></div><div className="footer-bottom"><span>{content.footer.copyright}</span><span>For reflection, not prediction.</span></div></footer>;
+  return <footer className="site-footer"><div className="footer-main"><div className="footer-brand"><Logo /><p>{content.footer.intro}</p><button className="instagram-link" onClick={() => window.open('https://www.instagram.com/taroha.official', '_blank', 'noopener,noreferrer')}><Instagram size={16} /> @taroha.official</button><a className="footer-email" href="mailto:taroha.official@gmail.com">taroha.official@gmail.com</a></div><div className="footer-links"><div><p className="footer-label">Explore</p>{navItems.slice(0, 5).map(item => <button key={item.page} onClick={() => navigate(item.page)}>{item.label}</button>)}</div><div><p className="footer-label">Begin here</p>{navItems.slice(5).map(item => <button key={item.page} onClick={() => navigate(item.page)}>{item.label}</button>)}<button onClick={() => navigate('admin')}><LockKeyhole size={13} /> Admin sign in</button></div></div></div><div className="footer-bottom"><span>{content.footer.copyright}</span><span>For reflection, not prediction.</span></div></footer>;
 }
 
 function HomePage({ content, services, reviews, navigate }: { content: SiteContent; services: Service[]; reviews: Review[]; navigate: (page: Page) => void }) {
-  const featured = reviews.filter(review => review.status === 'approved' && review.featured).slice(0, 2);
+  const featured = reviews.filter(review => review.status === 'approved' && review.consent_to_publish && review.featured).slice(0, 2);
   return <main>
     <section className="hero-section"><div className="hero-copy"><p className="eyebrow">{content.home.hero_eyebrow}</p><h1>{content.home.hero_heading}</h1><p className="hero-intro">{content.home.hero_intro}</p><div className="hero-actions"><Button onClick={() => navigate('menu')}>Explore readings</Button><button className="quiet-link" onClick={() => navigate('booking')}>Book your reading <ArrowRight size={16} /></button></div><div className="hero-note"><span className="line" /><span>Personal, considered, beautifully held.</span></div></div><div className="hero-art"><div className="art-orbit orbit-one" /><div className="art-orbit orbit-two" /><div className="art-moon"><div className="moon-cut" /></div><div className="art-card"><span>XVII</span><strong>THE STAR</strong><small>hope · renewal · direction</small></div><Sparkles className="art-sparkle sparkle-one" size={16} /><Sparkles className="art-sparkle sparkle-two" size={11} /><span className="art-star star-one">✦</span><span className="art-star star-two">✧</span><div className="art-caption"><span>taroha / 01</span><span>find clarity within</span></div></div></section>
-    <section className="intro-section page-width"><div className="intro-image"><img src="/images/TARO.png" alt="Taroha wordmark" /><span className="image-caption">Find clarity within</span></div><div className="intro-copy"><p className="eyebrow">The Taroha approach</p><h2>{content.home.about_heading}</h2><p>{content.home.about_body}</p><div className="principle-list"><div><span>01</span><strong>Come as you are</strong><p>No performance, no perfect question required.</p></div><div><span>02</span><strong>Leave with more light</strong><p>A reading that honours your agency and your next step.</p></div></div><button className="text-link" onClick={() => navigate('about')}>About Taroha <ArrowUpRight size={15} /></button></div></section>
+    <section className="intro-section page-width"><div className="intro-image approach-visual" role="img" aria-label="An editorial illustration of two tarot cards in warm natural tones"><div className="approach-surface"><span className="approach-sun" /><span className="approach-shadow" /><div className="approach-card approach-card-back"><span>II</span><i /><strong>THE HERMIT</strong><small>quiet · reflection</small></div><div className="approach-card approach-card-front"><span>XVII</span><i /><strong>THE STAR</strong><small>hope · renewal</small></div><span className="approach-visual-caption">A little more light<br />for the road ahead</span></div><span className="image-caption">A moment for reflection</span></div><div className="intro-copy"><p className="eyebrow">The Taroha approach</p><h2>{content.home.about_heading}</h2><p>{content.home.about_body}</p><div className="principle-list"><div><span>01</span><strong>Come as you are</strong><p>No performance, no perfect question required.</p></div><div><span>02</span><strong>Leave with more light</strong><p>A reading that honours your agency and your next step.</p></div></div><button className="text-link" onClick={() => navigate('about')}>About Taroha <ArrowUpRight size={15} /></button></div></section>
+    <OffersSection navigate={navigate} />
     <section className="formats-section"><div className="page-width"><SectionHeading eyebrow="Choose your way in" title="A reading for the moment you are in." body="Start with the format that feels most natural. Your topics shape the reading; your chosen format shapes how the guidance arrives." />{services.length ? <div className="format-grid">{services.map((service, index) => <button className="format-card" key={service.id} onClick={() => navigate('booking')}><span className="format-number">{String(index + 1).padStart(2, '0')}</span><h3>{service.name}</h3><p>{service.description}</p><strong>{money(Number(service.price))}</strong><ArrowUpRight className="card-arrow" size={18} /></button>)}</div> : <p className="public-empty-message">No reading services are currently available.</p>}</div></section>
     <section className="how-section page-width"><div className="how-intro"><p className="eyebrow">A simple ritual</p><h2>How it works</h2><p>Thoughtful, transparent and shaped around your actual question.</p></div><div className="steps-list"><div className="step"><span>01</span><div><h3>Choose your focus</h3><p>Select the topics that are asking for your attention.</p></div></div><div className="step"><span>02</span><div><h3>Choose your format</h3><p>Pick the pace and depth that feels right for you.</p></div></div><div className="step"><span>03</span><div><h3>Receive your clarity</h3><p>Submit your request, then let the next step be held with care.</p></div></div></div></section>
-    <section className="testimonial-section"><div className="page-width"><div className="testimonial-heading"><SectionHeading eyebrow="Kind words" title="What stays with you." body="A few reflections from people who made space for their own clarity." /><button className="text-link" onClick={() => navigate('reviews')}>Read all reviews <ArrowUpRight size={15} /></button></div>{featured.length ? <div className="testimonial-grid">{featured.map(review => <article className="testimonial-card" key={review.id}><Quote size={25} /><Stars rating={review.rating} /><p>“{review.review_text}”</p><footer><strong>{review.name_display === 'anonymous' ? 'A Taroha customer' : review.customer_name}</strong>{review.services?.name && <span>{review.services.name}</span>}</footer></article>)}</div> : <div className="empty-featured"><Sparkles size={20} /><p>Beautiful words from your customers will appear here once reviews are approved and featured.</p><button className="text-link" onClick={() => navigate('reviews')}>Explore reviews <ArrowRight size={15} /></button></div>}</div></section>
-    <section className="founder-preview page-width"><div className="founder-preview-copy"><p className="eyebrow">Meet your reader</p><h2>A reading is a conversation, not a verdict.</h2><p>{content.home.founder_preview}</p><button className="text-link" onClick={() => navigate('founder')}>Meet your reader <ArrowUpRight size={15} /></button></div><div className="founder-mark"><CircleUserRound size={48} strokeWidth={1} /><span>the person<br />behind the cards</span></div></section>
+    <section className="testimonial-section"><div className="page-width"><div className="testimonial-heading"><SectionHeading eyebrow="Kind words" title="What stays with you." body="A few reflections from people who made space for their own clarity." /><button className="text-link" onClick={() => navigate('reviews')}>Read all reviews <ArrowUpRight size={15} /></button></div>{featured.length ? <div className="testimonial-grid">{featured.map(review => <article className="testimonial-card" key={review.id}><Quote size={25} /><Stars rating={review.rating} /><p>“{review.review_text}”</p><footer><strong>{review.name_display === 'anonymous' ? 'A Taroha customer' : review.name_display === 'first' ? review.customer_name.trim().split(/\s+/)[0] : review.customer_name}</strong>{review.services?.name && <span>{review.services.name}</span>}</footer></article>)}</div> : <div className="empty-featured"><Sparkles size={20} /><p>Be the first to share the experience of a Taroha reading.</p><button className="text-link" onClick={() => navigate('reviews')}>Share your experience <ArrowRight size={15} /></button></div>}</div></section>
+    <section className="founder-preview page-width"><div className="founder-preview-copy"><p className="eyebrow">Meet your reader</p><h2>A reading is a conversation, not a verdict.</h2><p>{content.home.founder_preview}</p><button className="text-link" onClick={() => navigate('founder')}>Meet your reader <ArrowUpRight size={15} /></button></div><div className={content.founder.portrait ? 'founder-mark founder-mark-photo' : 'founder-mark'}>{content.founder.portrait ? <img src={content.founder.portrait} alt={content.founder.name} /> : <><CircleUserRound size={48} strokeWidth={1} /><span>Your portrait<br />can be added here</span></>}</div></section>
     <section className="home-cta"><div className="page-width"><p className="eyebrow">Your next chapter</p><h2>What is asking<br /><em>to be seen?</em></h2><Button onClick={() => navigate('booking')}>Book a reading</Button></div></section>
   </main>;
+}
+
+function OffersSection({ navigate }: { navigate: (page: Page) => void }) {
+  const [offer, setOffer] = useState<{ coupon_code: string; discount_percentage: number } | null>(null);
+  const [loading, setLoading] = useState(true);
+  const [error, setError] = useState('');
+  const [copied, setCopied] = useState(false);
+
+  useEffect(() => {
+    let active = true;
+    const loadOffer = async () => {
+      try {
+        const { data, error: invokeError } = await supabase.functions.invoke('booking-workflow', {
+          body: { action: 'public_offer' },
+        });
+        if (invokeError) throw invokeError;
+        if (!isRecord(data) || data.ok !== true) {
+          throw new Error(isRecord(data) && typeof data.error === 'string' ? data.error : 'The offer could not be loaded.');
+        }
+        if (data.offer === null) {
+          if (active) setOffer(null);
+          return;
+        }
+        if (!isRecord(data.offer) || typeof data.offer.coupon_code !== 'string'
+          || typeof data.offer.discount_percentage !== 'number'
+          || !Number.isInteger(data.offer.discount_percentage)) {
+          throw new Error('The active offer details are incomplete.');
+        }
+        if (active) setOffer({
+          coupon_code: data.offer.coupon_code,
+          discount_percentage: Number(data.offer.discount_percentage),
+        });
+      } catch (loadError) {
+        if (active) setError(getErrorMessage(loadError, 'The offer could not be loaded.'));
+      } finally {
+        if (active) setLoading(false);
+      }
+    };
+    void loadOffer();
+    return () => { active = false; };
+  }, []);
+
+  const copyCode = async () => {
+    if (!offer) return;
+    try {
+      await navigator.clipboard.writeText(offer.coupon_code);
+      setCopied(true);
+      window.setTimeout(() => setCopied(false), 1800);
+    } catch (copyError) {
+      setError(getErrorMessage(copyError, 'The coupon could not be copied. Select the code to copy it manually.'));
+    }
+  };
+
+  if (loading || (!offer && !error)) return null;
+  return <section className="offers-section page-width" aria-label="Offers">
+    {offer
+      ? <div className="public-offer-card">
+        <div><p className="eyebrow">A little something for your reading</p><h2>{offer.discount_percentage}% off eligible readings</h2><p>Use this offer for Detailed Voice Reading and Live Call Session. One redemption per customer; limited to 20 verified payments.</p></div>
+        <div className="public-offer-code"><span>Coupon code</span><strong>{offer.coupon_code}</strong><button type="button" onClick={() => void copyCode()}><Copy size={14} />{copied ? 'Copied' : 'Copy code'}</button><Button onClick={() => navigate('booking')} variant="dark">Use offer</Button></div>
+      </div>
+      : <p className="public-offer-error" role="alert">Offers could not be loaded right now: {error}</p>}
+  </section>;
 }
 
 function AboutPage({ content, navigate }: { content: SiteContent; navigate: (page: Page) => void }) {
@@ -332,27 +418,97 @@ function MenuPage({ services, topics, addons, navigate }: { services: Service[];
 
 function FounderPage({ content, navigate }: { content: SiteContent; navigate: (page: Page) => void }) {
   const founder = content.founder;
-  return <main className="page-shell"><section className="founder-hero page-width"><div className="founder-portrait">{founder.portrait ? <img src={founder.portrait} alt={founder.name} /> : <div className="portrait-placeholder"><CircleUserRound size={56} strokeWidth={1} /><span>Founder portrait<br />coming soon</span></div>}<span className="portrait-caption">the person behind taroha</span></div><div className="founder-hero-copy"><p className="eyebrow">Meet your reader</p><h1>{founder.name}</h1><p>{founder.intro}</p><div className="handwritten">with warmth,<br />curiosity & care</div></div></section><section className="founder-story page-width"><div className="story-index">T / 02</div><div className="story-content"><p className="eyebrow">The story behind Taroha</p><h2>{founder.story}</h2><div className="story-columns"><div><p className="eyebrow">My journey with tarot</p><p>{founder.journey}</p></div><div><p className="eyebrow">My reading philosophy</p><p>{founder.philosophy}</p></div></div></div></section><section className="expect-section"><div className="page-width expect-grid"><div><p className="eyebrow">What to expect</p><h2>A softer place to ask the real question.</h2></div><div><p>{founder.expect}</p><div className="expect-points"><span><Check size={16} /> Personalised attention</span><span><Check size={16} /> Clear communication</span><span><Check size={16} /> Space for reflection</span></div></div></div></section><section className="founder-message page-width"><Quote size={28} /><p>{founder.message}</p><span>— from the founder of Taroha</span></section><section className="page-cta page-width"><p className="eyebrow">Your next chapter</p><h2>Ready to find<br /><em>clarity within?</em></h2><Button onClick={() => navigate('booking')}>Book your reading</Button></section></main>;
+  return <main className="page-shell"><section className="founder-hero page-width"><div className="founder-portrait">{founder.portrait ? <img src={founder.portrait} alt={founder.name} /> : <div className="portrait-placeholder"><CircleUserRound size={56} strokeWidth={1} /><span>Your photograph<br />will appear here</span></div>}<span className="portrait-caption">the person behind taroha</span></div><div className="founder-hero-copy"><p className="eyebrow">Meet your reader</p><p className="reader-subheading">The person behind your reading.</p><h1>{founder.name}</h1><p>{founder.intro}</p><div className="handwritten">with warmth,<br />curiosity & care</div></div></section><section className="founder-story page-width"><div className="story-index">T / 02</div><div className="story-content"><p className="eyebrow">The story behind Taroha</p><h2>{founder.story}</h2><div className="story-columns"><div><p className="eyebrow">My journey with tarot</p><p>{founder.journey}</p></div><div><p className="eyebrow">My reading philosophy</p><p>{founder.philosophy}</p></div></div></div></section><section className="expect-section"><div className="page-width expect-grid"><div><p className="eyebrow">What to expect</p><h2>A softer place to ask the real question.</h2></div><div><p>{founder.expect}</p><div className="expect-points"><span><Check size={16} /> Personalised attention</span><span><Check size={16} /> Clear communication</span><span><Check size={16} /> Space for reflection</span></div></div></div></section><section className="founder-message page-width"><Quote size={28} /><p>{founder.message}</p><span>— from the founder of Taroha</span></section><section className="page-cta page-width"><p className="eyebrow">Your next chapter</p><h2>Ready to find<br /><em>clarity within?</em></h2><Button onClick={() => navigate('booking')}>Book your reading</Button></section></main>;
 }
 
 function ReviewsPage({ reviews, services, onReviewSubmitted }: { reviews: Review[]; services: Service[]; onReviewSubmitted: () => void }) {
   const [showForm, setShowForm] = useState(false);
   const [submitting, setSubmitting] = useState(false);
-  const [message, setMessage] = useState('');
-  const [form, setForm] = useState({ name: '', rating: 5, text: '', serviceId: '', display: 'anonymous' as 'first' | 'full' | 'anonymous', consent: false });
-  const approved = reviews.filter(review => review.status === 'approved');
+  const [message, setMessage] = useState<{ type: 'success' | 'error'; text: string } | null>(null);
+  const [form, setForm] = useState({
+    name: '',
+    rating: 5,
+    text: '',
+    serviceId: '',
+    display: 'anonymous' as 'first' | 'full' | 'anonymous',
+    consent: false,
+    website: '',
+  });
+  const published = reviews.filter(review => review.status === 'approved' && review.consent_to_publish);
   const submitReview = async (event: FormEvent) => {
     event.preventDefault();
-    if (!form.consent) return;
+    const name = form.name.trim();
+    const text = form.text.trim();
+    if (form.website.trim()) {
+      setMessage({ type: 'error', text: 'This submission could not be accepted. Please try again.' });
+      return;
+    }
+    if (name.length < 2 || name.length > 80 || text.length < 10 || text.length > 2000) {
+      setMessage({ type: 'error', text: 'Enter a name (2–80 characters) and an experience (10–2,000 characters).' });
+      return;
+    }
+    if (!form.consent) {
+      setMessage({ type: 'error', text: 'Please confirm that Taroha may publish your experience.' });
+      return;
+    }
     setSubmitting(true);
-    const { error } = await supabase.from('reviews').insert({ customer_name: form.name, rating: form.rating, review_text: form.text, service_id: form.serviceId || null, name_display: form.display, consent_to_publish: form.consent });
-    setSubmitting(false);
-    if (error) { setMessage('We could not send that just now. Please try again.'); return; }
-    setMessage('Thank you. Your review has been received and will be published after approval.');
-    setForm({ name: '', rating: 5, text: '', serviceId: '', display: 'anonymous', consent: false });
-    onReviewSubmitted();
+    setMessage(null);
+    try {
+      const { error } = await supabase.from('reviews').insert({
+        customer_name: name,
+        rating: form.rating,
+        review_text: text,
+        service_id: form.serviceId || null,
+        name_display: form.display,
+        consent_to_publish: true,
+        status: 'approved',
+      });
+      if (error) throw error;
+      setMessage({ type: 'success', text: 'Thank you. Your experience is now published below.' });
+      setForm({ name: '', rating: 5, text: '', serviceId: '', display: 'anonymous', consent: false, website: '' });
+      onReviewSubmitted();
+    } catch {
+      setMessage({ type: 'error', text: 'We could not publish that just now. Please try again.' });
+    } finally {
+      setSubmitting(false);
+    }
   };
-  return <main className="page-shell"><section className="page-hero page-width reviews-hero"><p className="eyebrow">Customer reviews</p><h1>Words from<br /><em>our customers.</em></h1><p>Real experiences, shared with permission. A little window into what a Taroha reading can feel like.</p><Button onClick={() => setShowForm(true)}>Share your experience</Button></section><section className="reviews-grid page-width">{approved.length ? approved.map(review => <article className="review-card" key={review.id}><div className="review-card-top"><Stars rating={review.rating} /><span>{review.services?.name ?? 'Taroha reading'}</span></div><p>“{review.review_text}”</p><footer>{review.name_display === 'anonymous' ? 'A Taroha customer' : review.customer_name}</footer></article>) : <div className="empty-state"><Sparkles size={23} /><h3>Your words will live here.</h3><p>Approved customer experiences will appear on this page.</p></div>}</section><section className="review-note"><div className="page-width"><Quote size={28} /><p>Sharing your experience can help someone else feel a little less alone in their question.</p></div></section>{showForm && <div className="modal-backdrop" onClick={() => setShowForm(false)}><div className="review-modal" onClick={event => event.stopPropagation()}><button className="modal-close" onClick={() => setShowForm(false)}><X size={19} /></button><p className="eyebrow">Share your experience</p><h2>Your words, held with care.</h2><form onSubmit={submitReview}><label>Your name<input required value={form.name} onChange={event => setForm({ ...form, name: event.target.value })} /></label><label>Rating<div className="rating-picker">{[1, 2, 3, 4, 5].map(rating => <button type="button" key={rating} onClick={() => setForm({ ...form, rating })} className={rating <= form.rating ? 'rating-star rating-star-active' : 'rating-star'}><Star size={22} fill="currentColor" /></button>)}</div></label><label>Reading format<select value={form.serviceId} onChange={event => setForm({ ...form, serviceId: event.target.value })}><option value="">Prefer not to say</option>{services.map(service => <option key={service.id} value={service.id}>{service.name}</option>)}</select></label><label>Your review<textarea required rows={5} value={form.text} onChange={event => setForm({ ...form, text: event.target.value })} /></label><fieldset><legend>How may we display your name?</legend><label className="radio-line"><input type="radio" checked={form.display === 'first'} onChange={() => setForm({ ...form, display: 'first' })} /> Display my first name</label><label className="radio-line"><input type="radio" checked={form.display === 'full'} onChange={() => setForm({ ...form, display: 'full' })} /> Display my full name</label><label className="radio-line"><input type="radio" checked={form.display === 'anonymous'} onChange={() => setForm({ ...form, display: 'anonymous' })} /> Publish anonymously</label></fieldset><label className="consent-line"><input type="checkbox" checked={form.consent} onChange={event => setForm({ ...form, consent: event.target.checked })} required /><span>I give Taroha permission to publish my review. I understand my name is only shown based on the choice above.</span></label>{message && <p className="form-message">{message}</p>}<Button type="submit" disabled={submitting || !form.consent}>{submitting ? 'Sending…' : 'Send for review'}</Button></form></div></div>}</main>;
+  return <main className="page-shell">
+    <section className="page-hero page-width reviews-hero">
+      <p className="eyebrow">Customer experiences</p>
+      <h1>Words from<br /><em>our customers.</em></h1>
+      <p>Real experiences, shared with permission. A little window into what a Taroha reading can feel like.</p>
+      <Button onClick={() => { setMessage(null); setShowForm(true); }}>Share your experience</Button>
+    </section>
+    <section className="reviews-grid page-width">
+      {published.length
+        ? published.map(review => <article className="review-card" key={review.id}>
+          <div className="review-card-top"><Stars rating={review.rating} /><span>{review.services?.name ?? 'Taroha reading'}</span></div>
+          <p>“{review.review_text}”</p>
+          <footer>{review.name_display === 'anonymous' ? 'A Taroha customer' : review.name_display === 'first' ? review.customer_name.trim().split(/\s+/)[0] : review.customer_name}</footer>
+        </article>)
+        : <div className="empty-state"><Sparkles size={23} /><h3>Your words will live here.</h3><p>Be the first to share an experience with Taroha.</p></div>}
+    </section>
+    <section className="review-note"><div className="page-width"><Quote size={28} /><p>Sharing your experience can help someone else feel a little less alone in their question.</p></div></section>
+    {showForm && <div className="modal-backdrop" onClick={() => setShowForm(false)}>
+      <div className="review-modal" onClick={event => event.stopPropagation()}>
+        <button className="modal-close" onClick={() => setShowForm(false)} aria-label="Close review form"><X size={19} /></button>
+        <p className="eyebrow">Share your experience</p>
+        <h2>Your words, held with care.</h2>
+        <form onSubmit={submitReview}>
+          <label>Your name<input required minLength={2} maxLength={80} value={form.name} onChange={event => setForm(current => ({ ...current, name: event.target.value }))} autoComplete="name" /></label>
+          <label>Rating<div className="rating-picker">{[1, 2, 3, 4, 5].map(rating => <button type="button" key={rating} onClick={() => setForm(current => ({ ...current, rating }))} className={rating <= form.rating ? 'rating-star rating-star-active' : 'rating-star'} aria-label={`${rating} out of 5 stars`}><Star size={22} fill="currentColor" /></button>)}</div></label>
+          <label>Reading type <span className="optional">optional</span><select value={form.serviceId} onChange={event => setForm(current => ({ ...current, serviceId: event.target.value }))}><option value="">Prefer not to say</option>{services.map(service => <option key={service.id} value={service.id}>{service.name}</option>)}</select></label>
+          <label>Your experience<textarea required minLength={10} maxLength={2000} rows={5} value={form.text} onChange={event => setForm(current => ({ ...current, text: event.target.value }))} /></label>
+          <label className="review-honeypot" aria-hidden="true">Leave this field empty<input tabIndex={-1} autoComplete="off" value={form.website} onChange={event => setForm(current => ({ ...current, website: event.target.value }))} /></label>
+          <fieldset><legend>How may we display your name?</legend><label className="radio-line"><input type="radio" checked={form.display === 'first'} onChange={() => setForm(current => ({ ...current, display: 'first' }))} /> Display my first name</label><label className="radio-line"><input type="radio" checked={form.display === 'full'} onChange={() => setForm(current => ({ ...current, display: 'full' }))} /> Display my full name</label><label className="radio-line"><input type="radio" checked={form.display === 'anonymous'} onChange={() => setForm(current => ({ ...current, display: 'anonymous' }))} /> Publish anonymously</label></fieldset>
+          <label className="consent-line"><input type="checkbox" checked={form.consent} onChange={event => setForm(current => ({ ...current, consent: event.target.checked }))} required /><span>I give Taroha permission to publish my experience. It will appear immediately.</span></label>
+          {message && <p className={message.type === 'success' ? 'form-message' : 'form-error'} role={message.type === 'success' ? 'status' : 'alert'}>{message.text}</p>}
+          <Button type="submit" disabled={submitting}>{submitting ? 'Publishing…' : 'Share your experience'}</Button>
+        </form>
+      </div>
+    </div>}
+  </main>;
 }
 
 function OrderSummary({ services, addons, selectedAddonIds, topics, selectedTopicIds, readings, slots, selectedDate }: { services: Service[]; addons: Addon[]; selectedAddonIds: string[]; topics: Topic[]; selectedTopicIds: string[]; readings: Record<string, ReadingSelection>; slots: AvailableAppointmentSlot[]; selectedDate: string }) {
@@ -389,6 +545,10 @@ function BookingPage({ services, topics, addons, availability, policies, onSubmi
   const [acknowledged, setAcknowledged] = useState(false);
   const [submitting, setSubmitting] = useState(false);
   const [error, setError] = useState('');
+  const [couponCode, setCouponCode] = useState('');
+  const [offerQuote, setOfferQuote] = useState<OfferQuote | null>(null);
+  const [offerError, setOfferError] = useState('');
+  const [quotingOffer, setQuotingOffer] = useState(false);
   const [result, setResult] = useState<BookingReceipt | null>(null);
   const [slots, setSlots] = useState<AvailableAppointmentSlot[]>([]);
   const [slotsLoading, setSlotsLoading] = useState(false);
@@ -414,6 +574,7 @@ function BookingPage({ services, topics, addons, availability, policies, onSubmi
       ));
     }
     setDraft(current => ({ ...current, [key]: value }));
+    if (key === 'email') setOfferQuote(null);
     setError('');
   };
   const updateReading = (topicId: string, values: Partial<ReadingSelection>) => {
@@ -428,6 +589,7 @@ function BookingPage({ services, topics, addons, availability, policies, onSubmi
         ...values,
       },
     }));
+    setOfferQuote(null);
     setError('');
   };
   const toggleTopic = (id: string) => {
@@ -441,9 +603,13 @@ function BookingPage({ services, topics, addons, availability, policies, onSubmi
     } else {
       setTopicIds(current => [...current, id]);
     }
+    setOfferQuote(null);
     setError('');
   };
-  const toggleAddon = (id: string) => setAddonIds(current => current.includes(id) ? current.filter(addonId => addonId !== id) : [...current, id]);
+  const toggleAddon = (id: string) => {
+    setAddonIds(current => current.includes(id) ? current.filter(addonId => addonId !== id) : [...current, id]);
+    setOfferQuote(null);
+  };
   const selectedSlotIdsByOtherReadings = new Set(topicIds
     .filter(topicId => topicId !== currentTopicId)
     .map(topicId => readingSelections[topicId]?.slotId)
@@ -546,16 +712,70 @@ function BookingPage({ services, topics, addons, availability, policies, onSubmi
   const firstLiveCallStep = topicIds.findIndex(topicId => services.find(service => service.id === readingSelections[topicId]?.serviceId)?.slug === 'live-call') + 1;
   const canContinueFormat = Boolean(currentService)
     && (currentService?.slug !== 'live-call' || !validateLiveCallSelection(currentTopicId));
+  const applyCoupon = async () => {
+    const code = couponCode.trim();
+    if (!code) {
+      setOfferError('Enter a coupon code.');
+      return;
+    }
+    if (!/^[^\s@]+@[^\s@]+\.[^\s@]+$/.test(draft.email.trim())) {
+      setOfferError('Enter a valid email address before applying a coupon.');
+      return;
+    }
+    if (!allReadingsValid) {
+      setOfferError('Choose a reading format before applying a coupon.');
+      return;
+    }
+    setQuotingOffer(true);
+    setOfferError('');
+    setOfferQuote(null);
+    try {
+      const { data, error: quoteError } = await supabase.rpc('quote_booking_offer', {
+        p_coupon_code: code,
+        p_customer_email: draft.email.trim(),
+        p_readings: topicIds.map(topicId => ({
+          topic_id: topicId,
+          service_id: readingSelections[topicId].serviceId,
+        })),
+        p_addon_ids: addonIds,
+      });
+      if (quoteError) throw quoteError;
+      const quote = Array.isArray(data) ? data[0] : data;
+      if (!isRecord(quote)
+        || !Number.isFinite(Number(quote.original_amount))
+        || !Number.isFinite(Number(quote.discount_amount))
+        || !Number.isFinite(Number(quote.final_amount))
+        || typeof quote.coupon_code !== 'string'
+        || typeof quote.discount_percentage !== 'number') {
+        throw new Error('The server could not confirm the coupon discount.');
+      }
+      setOfferQuote({
+        original_amount: Number(quote.original_amount),
+        discount_amount: Number(quote.discount_amount),
+        final_amount: Number(quote.final_amount),
+        coupon_code: quote.coupon_code,
+        discount_percentage: quote.discount_percentage,
+      });
+    } catch (quoteError) {
+      setOfferError(getErrorMessage(quoteError, 'The coupon could not be applied.'));
+    } finally {
+      setQuotingOffer(false);
+    }
+  };
   const submit = async (event: FormEvent) => {
     event.preventDefault();
     if (submissionLock.current) return;
     const validationError = validateBooking();
     if (validationError) { setError(validationError); return; }
+    if (couponCode.trim() && offerQuote?.coupon_code !== couponCode.trim().toUpperCase()) {
+      setError('Apply your coupon again to confirm the current discount before submitting.');
+      return;
+    }
     submissionLock.current = true;
     setSubmitting(true);
     setError('');
     try {
-      const { data, error: submitError } = await supabase.rpc('submit_booking_with_readings', {
+      const { data, error: submitError } = await supabase.rpc('submit_booking_with_offer', {
         p_customer_name: draft.customerName.trim(),
         p_customer_email: draft.email.trim(),
         p_customer_phone: draft.phone.trim(),
@@ -571,6 +791,7 @@ function BookingPage({ services, topics, addons, availability, policies, onSubmi
         p_addon_ids: addonIds,
         p_selected_date: draft.date,
         p_policy_acknowledged: acknowledged,
+        p_coupon_code: couponCode.trim() || null,
       });
       if (submitError) throw submitError;
       const booking = data?.[0];
@@ -584,10 +805,10 @@ function BookingPage({ services, topics, addons, availability, policies, onSubmi
         throw new Error(`Booking ${booking.reference_id} was received, but its receipt could not be loaded. Contact Taroha before retrying.`);
       }
       setResult({
+        ...receipt,
         reference_id: booking.reference_id,
         total_amount: totalAmount,
         payment_status: booking.payment_status,
-        ...receipt,
       });
       onSubmitted();
     } catch (submitError) {
@@ -614,7 +835,11 @@ function BookingPage({ services, topics, addons, availability, policies, onSubmi
         {reading.slot_starts_at && reading.slot_ends_at && <small>{new Date(`${result.selected_date}T00:00:00`).toLocaleDateString('en-IN', { day: 'numeric', month: 'long', year: 'numeric' })} · {formatSlotTime(reading.slot_starts_at)} – {formatSlotTime(reading.slot_ends_at)}</small>}
       </article>)}
       {result.addons.length > 0 && <div className="receipt-addons"><span>Add-ons</span>{result.addons.map((addon, index) => <p key={`${addon.name}-${index}`}>{addon.name}<strong>{money(addon.price)}</strong></p>)}</div>}
-      <div className="receipt-total"><span>Combined total</span><strong>{money(result.total_amount)}</strong></div>
+      {result.discount_amount > 0 && <>
+        <div className="receipt-cost-row"><span>Original total</span><strong>{money(result.original_total_amount)}</strong></div>
+        <div className="receipt-cost-row"><span>Offer{result.offer_code ? ` · ${result.offer_code}` : ''}</span><strong>−{money(result.discount_amount)}</strong></div>
+      </>}
+      <div className="receipt-total"><span>Final payable amount</span><strong>{money(result.total_amount)}</strong></div>
     </div>
     <Button onClick={() => window.location.hash = 'home'}>Return home</Button>
   </section></main>;
@@ -668,6 +893,27 @@ function BookingPage({ services, topics, addons, availability, policies, onSubmi
             })}
             <div><span>Requested date</span><strong>{draft.date ? new Date(`${draft.date}T00:00:00`).toLocaleDateString('en-IN', { weekday: 'long', day: 'numeric', month: 'long', year: 'numeric' }) : '—'}</strong><p>{hasLiveCall ? 'Individual appointment times are listed with each Live Call reading.' : 'No specific time required'}</p></div>
           </div>
+          <div className="booking-offer">
+            <p className="eyebrow">Have a coupon?</p>
+            <div className="booking-offer-controls">
+              <label>Coupon code<input value={couponCode} onChange={event => {
+                setCouponCode(event.target.value);
+                setOfferQuote(null);
+                setOfferError('');
+                setError('');
+              }} maxLength={40} autoCapitalize="characters" /></label>
+              <button type="button" className="button button-secondary" onClick={() => void applyCoupon()} disabled={quotingOffer}>
+                {quotingOffer ? 'Checking…' : 'Apply coupon'}
+              </button>
+            </div>
+            <p className="payment-privacy-note">Coupons apply only to Detailed Voice Reading and Live Call Session. One successful redemption per customer.</p>
+            {offerError && <p className="form-error" role="alert"><AlertCircle size={15} /> {offerError}</p>}
+            {offerQuote && <div className="offer-quote" role="status">
+              <p><span>Original total</span><strong>{money(offerQuote.original_amount)}</strong></p>
+              <p><span>{offerQuote.coupon_code} · {offerQuote.discount_percentage}% off</span><strong>−{money(offerQuote.discount_amount)}</strong></p>
+              <p className="offer-quote-final"><span>Final payable amount</span><strong>{money(offerQuote.final_amount)}</strong></p>
+            </div>}
+          </div>
           <div className="policy-ack"><p className="eyebrow">Before you book</p>{policies.map(policy => <span key={policy}><Check size={14} /> {policy}</span>)}<label className="consent-line"><input type="checkbox" checked={acknowledged} onChange={event => { setAcknowledged(event.target.checked); setError(''); }} required /><span>I have read and acknowledge the booking policies.</span></label></div>
           {error && <p className="form-error" role="alert"><AlertCircle size={15} /> {error}</p>}
           {error && hasLiveCall && <button type="button" className="review-availability-link" onClick={() => { setError(''); setStep(firstLiveCallStep); }}>Review live-call selections</button>}
@@ -684,7 +930,7 @@ function BookingPage({ services, topics, addons, availability, policies, onSubmi
 function StepTitle({ eyebrow, title, body }: { eyebrow: string; title: string; body: string }) { return <div className="step-title"><p className="eyebrow">{eyebrow}</p><h2>{title}</h2><p>{body}</p></div>; }
 
 function ContactPage({ navigate }: { navigate: (page: Page) => void }) {
-  return <main className="page-shell"><section className="page-hero page-width"><p className="eyebrow">Contact</p><h1>Let’s make space<br /><em>for the question.</em></h1><p>For booking questions, availability or a little help choosing a format, write to Taroha.</p></section><section className="contact-grid page-width"><div className="contact-card"><Mail size={21} /><p className="eyebrow">Email</p><a href="mailto:hello@taroha.studio">hello@taroha.studio</a><span>We usually reply within 1–2 business days.</span></div><div className="contact-card"><MessageCircle size={21} /><p className="eyebrow">WhatsApp</p><a href="https://wa.me/918712410249" target="_blank" rel="noreferrer">+91 87124 10249</a><span>For booking-related conversations.</span></div><div className="contact-card"><Instagram size={21} /><p className="eyebrow">Instagram</p><a href="https://www.instagram.com/taroha.official" target="_blank" rel="noreferrer">@taroha.official</a><span>Follow along for gentle reminders.</span></div></section><section className="contact-bottom page-width"><div><p className="eyebrow">Ready when you are</p><h2>Start with what<br /><em>you know.</em></h2></div><Button onClick={() => navigate('booking')}>Book a reading</Button></section></main>;
+  return <main className="page-shell"><section className="page-hero page-width"><p className="eyebrow">Contact</p><h1>Let’s make space<br /><em>for the question.</em></h1><p>For booking questions, availability or a little help choosing a format, write to Taroha.</p></section><section className="contact-grid page-width"><div className="contact-card"><Mail size={21} /><p className="eyebrow">Email</p><a href="mailto:taroha.official@gmail.com">taroha.official@gmail.com</a><span>We usually reply within 1–2 business days.</span></div><div className="contact-card"><MessageCircle size={21} /><p className="eyebrow">WhatsApp</p><a href="https://wa.me/918712410249" target="_blank" rel="noreferrer">+91 87124 10249</a><span>For booking-related conversations.</span></div><div className="contact-card"><Instagram size={21} /><p className="eyebrow">Instagram</p><a href="https://www.instagram.com/taroha.official" target="_blank" rel="noreferrer">@taroha.official</a><span>Follow along for gentle reminders.</span></div></section><section className="contact-bottom page-width"><div><p className="eyebrow">Ready when you are</p><h2>Start with what<br /><em>you know.</em></h2></div><Button onClick={() => navigate('booking')}>Book a reading</Button></section></main>;
 }
 
 function AuthPanel({ onAuthenticated }: { onAuthenticated: (session: Session) => void }) {
@@ -720,7 +966,7 @@ function AdminPage({ session, sessionStatus, sessionError, retrySessionCheck, on
   const [profileCheck, setProfileCheck] = useState<ProfileCheck | null>(null);
   const [bookings, setBookings] = useState<AdminBookingRecord[]>([]);
   const [bookingLoadError, setBookingLoadError] = useState('');
-  const [tab, setTab] = useState<'overview' | 'bookings' | 'availability' | 'slots' | 'payments' | 'reviews' | 'content'>('overview');
+  const [tab, setTab] = useState<'overview' | 'bookings' | 'availability' | 'slots' | 'payments' | 'offers' | 'reviews' | 'content'>('overview');
   const [loading, setLoading] = useState(false);
   const [bookingFilter, setBookingFilter] = useState('all');
   const [search, setSearch] = useState('');
@@ -878,7 +1124,7 @@ function AdminPage({ session, sessionStatus, sessionError, retrySessionCheck, on
     if (!data) throw new Error('No availability record was updated. Refresh the dashboard and try again.');
     refresh();
   };
-  const tabItems = [{ key: 'overview', label: 'Overview', icon: LayoutDashboard }, { key: 'bookings', label: 'Bookings', icon: BookOpenText }, { key: 'availability', label: 'Availability', icon: CalendarDays }, { key: 'slots', label: 'Live-call slots', icon: Clock3 }, { key: 'payments', label: 'Payment setup', icon: WalletCards }, { key: 'reviews', label: 'Reviews', icon: Star }, { key: 'content', label: 'Website content', icon: Pencil }];
+  const tabItems = [{ key: 'overview', label: 'Overview', icon: LayoutDashboard }, { key: 'bookings', label: 'Bookings', icon: BookOpenText }, { key: 'availability', label: 'Availability', icon: CalendarDays }, { key: 'slots', label: 'Live-call slots', icon: Clock3 }, { key: 'payments', label: 'Payment setup', icon: WalletCards }, { key: 'offers', label: 'Manage Offer', icon: Sparkles }, { key: 'reviews', label: 'Reviews', icon: Star }, { key: 'content', label: 'Website content', icon: Pencil }];
   const openWorkflow = (booking: AdminBookingRecord, mode: WorkflowModalMode) => setWorkflowModal({ booking, mode });
   const refreshWorkflow = () => { setWorkflowRefresh(version => version + 1); refresh(); };
   return <main className="admin-shell">
@@ -948,6 +1194,7 @@ function AdminPage({ session, sessionStatus, sessionError, retrySessionCheck, on
         {tab === 'availability' && <AvailabilityAdmin availability={availability} loading={availabilityLoading} error={availabilityError} onRetry={refresh} onAddDate={addAvailability} onToggle={toggleDay} onUpdateCapacities={saveAvailabilityCapacities} />}
         {tab === 'slots' && <AppointmentSlotsAdmin availability={availability} onChanged={refresh} />}
         {tab === 'payments' && <PaymentSettingsAdmin />}
+        {tab === 'offers' && <OffersAdmin />}
         {tab === 'reviews' && <ReviewsAdmin reviews={reviews} services={services} refresh={refresh} />}
         {tab === 'content' && <ContentAdmin content={content} refresh={refresh} />}
       </section>
@@ -1553,7 +1800,124 @@ function AppointmentSlotsAdmin({ availability, onChanged }: { availability: Avai
 }
 
 function PlusIcon() { return <span>+</span>; }
-function ReviewsAdmin({ reviews, services, refresh }: { reviews: Review[]; services: Service[]; refresh: () => void }) { const updateReview = async (id: string, values: Partial<Review>) => { await supabase.from('reviews').update(values).eq('id', id); refresh(); }; return <div className="admin-content"><div className="admin-intro-row"><div><p className="eyebrow">Review moderation</p><h2>Keep the words genuine.</h2><p>Nothing appears publicly until you approve it. Publishing consent and name display remain separate choices.</p></div></div><div className="review-admin-list">{reviews.length ? reviews.map(review => <div className="review-admin-card" key={review.id}><div className="review-admin-top"><div><Stars rating={review.rating} /><span>{new Date(review.created_at).toLocaleDateString('en-IN')}</span></div><span className={`status-pill status-${review.status}`}>{review.status}</span></div><p>“{review.review_text}”</p><div className="review-admin-meta"><span>{review.customer_name} · {review.name_display}</span><span>{services.find(service => service.id === review.service_id)?.name || 'Format not shared'}</span></div><div className="review-admin-actions">{review.status !== 'approved' && <button onClick={() => updateReview(review.id, { status: 'approved' })}><Check size={14} /> Approve</button>}{review.status !== 'rejected' && <button onClick={() => updateReview(review.id, { status: 'rejected' })}>Reject</button>}{review.status === 'approved' && <button onClick={() => updateReview(review.id, { featured: !review.featured })}><Heart size={14} fill={review.featured ? 'currentColor' : 'none'} /> {review.featured ? 'Featured' : 'Feature'}</button>}</div></div>) : <EmptyAdmin text="Submitted reviews will appear here for moderation." />}</div></div>; }
+function OffersAdmin() {
+  const [couponCode, setCouponCode] = useState('');
+  const [discountPercentage, setDiscountPercentage] = useState('10');
+  const [isActive, setIsActive] = useState(false);
+  const [loading, setLoading] = useState(true);
+  const [saving, setSaving] = useState(false);
+  const [feedback, setFeedback] = useState<{ type: 'success' | 'error'; text: string } | null>(null);
+
+  useEffect(() => {
+    let active = true;
+    const loadOffer = async () => {
+      try {
+        const { data, error } = await supabase.functions.invoke('booking-workflow', {
+          body: { action: 'admin_get_offer' },
+        });
+        if (error) throw error;
+        if (!isRecord(data) || data.ok !== true || !isRecord(data.offer)
+          || typeof data.offer.coupon_code !== 'string'
+          || typeof data.offer.discount_percentage !== 'number'
+          || typeof data.offer.is_active !== 'boolean') {
+          throw new Error(isRecord(data) && typeof data.error === 'string' ? data.error : 'Offer settings could not be loaded.');
+        }
+        if (active) {
+          setCouponCode(data.offer.coupon_code);
+          setDiscountPercentage(String(data.offer.discount_percentage));
+          setIsActive(data.offer.is_active);
+        }
+      } catch (loadError) {
+        if (active) setFeedback({ type: 'error', text: getErrorMessage(loadError, 'Offer settings could not be loaded.') });
+      } finally {
+        if (active) setLoading(false);
+      }
+    };
+    void loadOffer();
+    return () => { active = false; };
+  }, []);
+
+  const save = async (event: FormEvent) => {
+    event.preventDefault();
+    setSaving(true);
+    setFeedback(null);
+    try {
+      const { data, error } = await supabase.functions.invoke('booking-workflow', {
+        body: {
+          action: 'admin_save_offer',
+          coupon_code: couponCode,
+          discount_percentage: Number(discountPercentage),
+          is_active: isActive,
+        },
+      });
+      if (error) throw error;
+      if (!isRecord(data) || data.ok !== true || !isRecord(data.offer)) {
+        throw new Error(isRecord(data) && typeof data.error === 'string' ? data.error : 'The offer could not be saved.');
+      }
+      setCouponCode(String(data.offer.coupon_code));
+      setDiscountPercentage(String(data.offer.discount_percentage));
+      setIsActive(data.offer.is_active === true);
+      setFeedback({ type: 'success', text: 'Offer saved. The public Offers section is now up to date.' });
+    } catch (saveError) {
+      setFeedback({ type: 'error', text: getErrorMessage(saveError, 'The offer could not be saved.') });
+    } finally {
+      setSaving(false);
+    }
+  };
+
+  return <div className="admin-content">
+    <div className="admin-intro-row"><div><p className="eyebrow">One simple campaign</p><h2>Manage Offer</h2><p>Set the coupon displayed on your website. It applies only to Detailed Voice Reading and Live Call Session.</p></div></div>
+    <section className="admin-panel offer-admin-panel">
+      {loading ? <div className="loading-state"><LoaderCircle className="spin" size={18} /> Loading offer settings…</div>
+        : <form className="offer-admin-form" onSubmit={save}>
+          <label>Coupon name / code<input value={couponCode} onChange={event => setCouponCode(event.target.value)} maxLength={40} placeholder="e.g. TAROHA20" required={isActive} /></label>
+          <label>Discount percentage<input type="number" min={1} max={99} step={1} value={discountPercentage} onChange={event => setDiscountPercentage(event.target.value)} required /></label>
+          <div className="offer-admin-toggle">
+            <div><strong>Offer status</strong><span>{isActive ? 'Active — visible on your website' : 'Inactive — hidden from customers'}</span></div>
+            <button type="button" className={isActive ? 'toggle toggle-on' : 'toggle'} role="switch" aria-checked={isActive} aria-label="Toggle offer active status" onClick={() => setIsActive(value => !value)}><span /></button>
+          </div>
+          <p className="payment-privacy-note">The initial campaign is limited to 20 successfully verified payments and one redemption per customer email. The limit is fixed.</p>
+          {feedback && <p className={feedback.type === 'success' ? 'form-message' : 'form-error'} role={feedback.type === 'success' ? 'status' : 'alert'}>{feedback.text}</p>}
+          <button type="submit" className="button button-dark" disabled={saving}>{saving ? 'Saving…' : 'Save Offer'}</button>
+        </form>}
+    </section>
+  </div>;
+}
+
+function ReviewsAdmin({ reviews, services, refresh }: { reviews: Review[]; services: Service[]; refresh: () => void }) {
+  const [deletingId, setDeletingId] = useState('');
+  const [error, setError] = useState('');
+  const removeReview = async (review: Review) => {
+    if (!window.confirm(`Delete the customer experience from ${review.customer_name}? This cannot be undone.`)) return;
+    setDeletingId(review.id);
+    setError('');
+    try {
+      const { data, error: deleteError } = await supabase
+        .from('reviews')
+        .delete()
+        .eq('id', review.id)
+        .select('id')
+        .maybeSingle();
+      if (deleteError) throw deleteError;
+      if (!data) throw new Error('No review was deleted. Confirm that your administrator session is active.');
+      refresh();
+    } catch (deleteError) {
+      setError(getErrorMessage(deleteError, 'The review could not be deleted.'));
+    } finally {
+      setDeletingId('');
+    }
+  };
+  return <div className="admin-content">
+    <div className="admin-intro-row"><div><p className="eyebrow">Customer experiences</p><h2>Reviews, shared directly.</h2><p>New experiences appear on the website immediately. Delete any review you no longer want published.</p></div></div>
+    {error && <p className="form-error workflow-notice" role="alert">{error}</p>}
+    <div className="review-admin-list">{reviews.length ? reviews.map(review => <div className="review-admin-card" key={review.id}>
+      <div className="review-admin-top"><div><Stars rating={review.rating} /><span>{new Date(review.created_at).toLocaleDateString('en-IN')}</span></div><span className={`status-pill status-${review.status}`}>{review.status === 'approved' ? 'Published' : 'Legacy hidden'}</span></div>
+      <p>“{review.review_text}”</p>
+      <div className="review-admin-meta"><span>{review.customer_name} · {review.name_display}</span><span>{review.services?.name ?? services.find(service => service.id === review.service_id)?.name ?? 'Format not shared'}</span></div>
+      <div className="review-admin-actions"><button type="button" className="review-delete-button" disabled={deletingId === review.id} onClick={() => void removeReview(review)}><Trash2 size={14} />{deletingId === review.id ? 'Deleting…' : 'Delete review'}</button></div>
+    </div>) : <EmptyAdmin text="Submitted customer experiences will appear here." />}</div>
+  </div>;
+}
 function ContentAdmin({ content, refresh }: { content: SiteContent; refresh: () => void }) { const [heading, setHeading] = useState(content.home.hero_heading); const [intro, setIntro] = useState(content.home.hero_intro); const [saving, setSaving] = useState(false); const save = async () => { setSaving(true); await supabase.from('website_content').update({ value: { ...content.home, hero_heading: heading, hero_intro: intro } }).eq('key', 'home'); setSaving(false); refresh(); }; return <div className="admin-content"><div className="admin-intro-row"><div><p className="eyebrow">Website content</p><h2>Keep the public voice current.</h2><p>These edits publish to the home page without changing the structure of your site.</p></div><Button onClick={save} disabled={saving}>{saving ? 'Saving…' : 'Save changes'}</Button></div><div className="admin-panel content-editor"><label>Hero heading<input value={heading} onChange={event => setHeading(event.target.value)} /></label><label>Hero introduction<textarea rows={5} value={intro} onChange={event => setIntro(event.target.value)} /></label><div className="content-preview"><p className="eyebrow">Preview</p><h2>{heading}</h2><p>{intro}</p></div></div><div className="content-settings-grid"><div><Settings2 size={18} /><strong>More content controls</strong><p>Founder profile, about page, policies and footer content are stored in the same editable content library.</p></div><div><ShieldCheck size={18} /><strong>Protected publishing</strong><p>Only signed-in administrator accounts can change public content.</p></div></div></div>; }
 
 export default function App() {
@@ -1676,7 +2040,7 @@ export default function App() {
       setSiteDataErrors([]);
       try {
         const [reviewsResult, availabilityResult, contentResult] = await Promise.all([
-          supabase.from('reviews').select('*, services(name)').eq('status', 'approved').eq('consent_to_publish', true).order('created_at', { ascending: false }),
+          supabase.from('reviews').select('*, services(name)').order('created_at', { ascending: false }),
           supabase.from('availability_days').select('*').order('available_date'),
           supabase.from('website_content').select('key, value').eq('published', true),
         ]);

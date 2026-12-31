@@ -41,15 +41,23 @@ function statusPriority(status: WorkflowEmailDeliveryEvent['status']) {
 }
 
 function compareEvents(left: WorkflowEmailDeliveryEvent, right: WorkflowEmailDeliveryEvent) {
-  // created_at orders event records; delivered_at cannot be compared to failed attempts.
   const leftTime = parseTimestamp(left.created_at);
   const rightTime = parseTimestamp(right.created_at);
   if (leftTime && rightTime) {
     const timeDifference = compareTimestamps(leftTime, rightTime);
     if (timeDifference) return timeDifference;
+
+    if (left.status === 'sent' && right.status === 'failed') {
+      const deliveryTime = left.delivered_at ? parseTimestamp(left.delivered_at) : null;
+      if (deliveryTime && compareTimestamps(deliveryTime, rightTime) > 0) return 1;
+    }
+    if (right.status === 'sent' && left.status === 'failed') {
+      const deliveryTime = right.delivered_at ? parseTimestamp(right.delivered_at) : null;
+      if (deliveryTime && compareTimestamps(deliveryTime, leftTime) > 0) return -1;
+    }
   }
 
-  // When timestamps cannot order events, prefer showing an unresolved state over hiding it.
+  // When timestamps cannot order attempts, prefer showing an unresolved state.
   const priorityDifference = statusPriority(left.status) - statusPriority(right.status);
   if (priorityDifference) return priorityDifference;
   if (!leftTime && rightTime) return -1;

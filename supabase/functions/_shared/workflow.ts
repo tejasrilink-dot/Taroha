@@ -119,26 +119,54 @@ export async function sendWorkflowEmail(
   }
 
   let deliveryError = '';
-  const apiKey = Deno.env.get('RESEND_API_KEY');
-  const from = Deno.env.get('RESEND_FROM_EMAIL');
-  if (!apiKey || !from) {
-    deliveryError = 'Resend is not configured. Set RESEND_API_KEY and RESEND_FROM_EMAIL in Supabase Edge Function secrets.';
+  const gatewayUrl = Deno.env.get('GMAIL_GATEWAY_URL');
+  const gatewaySecret = Deno.env.get('GMAIL_GATEWAY_SECRET');
+
+  if (!gatewayUrl || !gatewaySecret) {
+    deliveryError = 'Gmail email gateway is not configured.';
   } else {
     try {
-      const response = await fetch('https://api.resend.com/emails', {
+      const response = await fetch(gatewayUrl, {
         method: 'POST',
         headers: {
-          Authorization: `Bearer ${apiKey}`,
           'Content-Type': 'application/json',
         },
-        body: JSON.stringify({ from, to: [recipient], subject, html, text }),
+        body: JSON.stringify({
+          secret: gatewaySecret,
+          to: recipient,
+          subject,
+          html,
+          text: `${text.trimEnd()}\n\nContact: taroha.official@gmail.com`,
+        }),
+        redirect: 'follow',
       });
-      if (!response.ok) {
-        const detail = await response.text();
-        deliveryError = `Resend rejected the email (${response.status}): ${detail.slice(0, 500)}`;
+
+      const responseText = await response.text();
+
+      let result: unknown = null;
+
+      try {
+        result = JSON.parse(responseText);
+      } catch {
+        result = null;
+      }
+
+      if (
+        !response.ok ||
+        !isRecord(result) ||
+        result.ok !== true
+      ) {
+        const detail =
+          isRecord(result) && typeof result.error === 'string'
+            ? result.error
+            : responseText.slice(0, 500);
+
+        deliveryError = `Gmail gateway failed (${response.status}): ${detail}`;
       }
     } catch (error) {
-      deliveryError = `Email delivery failed: ${error instanceof Error ? error.message : 'network error'}`;
+      deliveryError = `Gmail email delivery failed: ${
+        error instanceof Error ? error.message : 'network error'
+      }`;
     }
   }
 
@@ -169,8 +197,8 @@ export async function attemptWorkflowEmail(
   }
 }
 
-export function emailShell(title: string, content: string) {
-  return `<!doctype html><html><body style="margin:0;background:#f7f4ee;color:#2d2925;font-family:Arial,sans-serif"><main style="max-width:620px;margin:32px auto;padding:32px;background:#fff"><p style="font-size:12px;letter-spacing:2px;text-transform:uppercase;color:#8a6c58">Taroha</p><h1 style="font-weight:500">${escapeHtml(title)}</h1>${content}<p style="margin-top:32px;color:#746d66">With care,<br>Taroha</p></main></body></html>`;
+export function emailShell(title: string, content: string, signature = 'Taroha', brand = 'Taroha') {
+  return `<!doctype html><html><body style="margin:0;background:#f7f4ee;color:#2d2925;font-family:Arial,sans-serif"><main style="max-width:620px;margin:32px auto;padding:32px;background:#fff"><p style="font-size:12px;letter-spacing:2px;text-transform:uppercase;color:#8a6c58">${escapeHtml(brand)}</p><h1 style="font-weight:500">${escapeHtml(title)}</h1>${content}<p style="margin-top:32px;color:#746d66">With care,<br>${escapeHtml(signature)}</p><p style="margin-top:24px;padding-top:16px;border-top:1px solid #e8e2d9;font-size:13px;color:#746d66">Questions? <a href="mailto:taroha.official@gmail.com" style="color:#8a6c58">taroha.official@gmail.com</a></p></main></body></html>`;
 }
 
 export function escapeHtml(value: string) {

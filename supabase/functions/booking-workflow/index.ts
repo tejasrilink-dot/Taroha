@@ -30,6 +30,29 @@ function isString(value: unknown): value is string {
   return typeof value === 'string';
 }
 
+function formatAppointmentDate(value: unknown) {
+  if (typeof value !== 'string' || !/^\d{4}-\d{2}-\d{2}$/.test(value)) return 'Date unavailable';
+  const date = new Date(`${value}T00:00:00+05:30`);
+  if (Number.isNaN(date.getTime())) return 'Date unavailable';
+  return new Intl.DateTimeFormat('en-IN', {
+    day: 'numeric',
+    month: 'long',
+    year: 'numeric',
+    timeZone: 'Asia/Kolkata',
+  }).format(date);
+}
+
+function formatAppointmentTime(value: unknown) {
+  if (typeof value !== 'string') return null;
+  const date = new Date(value);
+  if (Number.isNaN(date.getTime())) return null;
+  return new Intl.DateTimeFormat('en-IN', {
+    hour: 'numeric',
+    minute: '2-digit',
+    timeZone: 'Asia/Kolkata',
+  }).format(date);
+}
+
 async function lookupPaymentLink(admin: ReturnType<typeof serviceClient>, token: string) {
   if (!/^[A-Za-z0-9_-]{40,50}$/.test(token)) throw new Error('This payment link is invalid or expired.');
   const tokenHash = await hashToken(token);
@@ -60,6 +83,12 @@ function isPaymentLinkDetails(value: unknown): value is PaymentLinkDetails {
 
 async function paymentDetails(admin: ReturnType<typeof serviceClient>, token: string) {
   const { details } = await lookupPaymentLink(admin, token);
+  const { data: booking, error: bookingError } = await admin
+    .from('bookings')
+    .select('original_total_amount, discount_amount, offer_code')
+    .eq('reference_id', details.reference_id)
+    .single();
+  if (bookingError) throw new Error(`The booking total could not be loaded: ${bookingError.message}`);
   let qrUrl: string | null = null;
   if (details.qr_storage_path) {
     const { data, error } = await admin.storage
@@ -71,6 +100,9 @@ async function paymentDetails(admin: ReturnType<typeof serviceClient>, token: st
   return {
     reference_id: details.reference_id,
     total_amount: Number(details.total_amount),
+    original_total_amount: Number(booking.original_total_amount),
+    discount_amount: Number(booking.discount_amount),
+    offer_code: booking.offer_code,
     booking_status: details.booking_status,
     payment_status: details.payment_status,
     selected_date: details.selected_date,
@@ -244,7 +276,61 @@ Deno.serve(async (request) => {
       return jsonResponse(200, { ok: true, details });
     }
 
+    if (action === 'public_offer') {
+      const { data, error } = await admin
+        .from('offer_campaign')
+        .select('coupon_code, discount_percentage, is_active')
+        .eq('id', 1)
+        .maybeSingle();
+      if (error) throw new Error(`The current offer could not be loaded: ${error.message}`);
+      const offer = data?.is_active
+        ? {
+          coupon_code: data.coupon_code,
+          discount_percentage: data.discount_percentage,
+          is_active: true,
+        }
+        : null;
+      return jsonResponse(200, { ok: true, offer });
+    }
+
     await requireAdmin(request, admin);
+
+    if (action === 'admin_get_offer') {
+      const { data, error } = await admin
+        .from('offer_campaign')
+        .select('coupon_code, discount_percentage, is_active')
+        .eq('id', 1)
+        .single();
+      if (error) throw new Error(`The offer could not be loaded: ${error.message}`);
+      return jsonResponse(200, { ok: true, offer: data });
+    }
+
+    if (action === 'admin_save_offer') {
+      const couponCode = typeof body.coupon_code === 'string' ? body.coupon_code.trim().toUpperCase() : '';
+      const discountPercentage = Number(body.discount_percentage);
+      if (couponCode.length > 40 || (couponCode && !/^[A-Z0-9_-]+$/.test(couponCode))) {
+        throw new Error('Use up to 40 letters, numbers, hyphens, or underscores for the coupon code.');
+      }
+      if (!Number.isInteger(discountPercentage) || discountPercentage < 1 || discountPercentage > 99) {
+        throw new Error('Enter a discount percentage from 1 to 99.');
+      }
+      if (typeof body.is_active !== 'boolean' || (body.is_active && !couponCode)) {
+        throw new Error('Enter a coupon code before activating the offer.');
+      }
+      const { data, error } = await admin
+        .from('offer_campaign')
+        .update({
+          coupon_code: couponCode,
+          discount_percentage: discountPercentage,
+          is_active: body.is_active,
+          updated_at: new Date().toISOString(),
+        })
+        .eq('id', 1)
+        .select('coupon_code, discount_percentage, is_active')
+        .single();
+      if (error) throw new Error(`The offer could not be saved: ${error.message}`);
+      return jsonResponse(200, { ok: true, offer: data });
+    }
 
     if (action === 'admin_cleanup_expired') {
       const { data, error } = await admin.rpc('get_expired_payment_reservations');
@@ -389,18 +475,101 @@ Deno.serve(async (request) => {
         throw new Error('Payment was verified, but its confirmation details could not be loaded. Refresh the booking.');
       }
       const { data: booking, error: bookingError } = await admin
-        .from('bookings').select('id, reference_id, customer_name, customer_email')
+        .from('bookings')
+        .select('id, reference_id, customer_name, customer_email, selected_date, topic_ids, services(name, slug), appointment_slots(starts_at, ends_at), booking_line_items(reading_order, guidance_topics(name), services(name, slug), appointment_slots(starts_at, ends_at))')
         .eq('id', payment.booking_id).single();
       if (bookingError) {
         return jsonResponse(200, { ok: true, email_sent: false, email_error: `Payment was verified, but confirmation email details could not be loaded: ${bookingError.message}` });
       }
+      const lineItems = (Array.isArray(booking.booking_line_items) ? booking.booking_line_items : [])
+        .filter(isRecord)
+        .sort((left, right) => Number(left.reading_order ?? 0) - Number(right.reading_order ?? 0));
+      let legacyTopicNames: string[] = [];
+      if (!lineItems.length && Array.isArray(booking.topic_ids)) {
+        const topicIds = booking.topic_ids.filter(
+          (topicId): topicId is string => typeof topicId === 'string' && topicId.trim().length > 0,
+        );
+        if (topicIds.length) {
+          const { data: topics, error: topicsError } = await admin
+            .from('guidance_topics')
+            .select('id, name')
+            .in('id', topicIds);
+          if (topicsError) {
+            console.error(`Legacy booking topic names could not be loaded: ${topicsError.message}`);
+          } else {
+            const namesById = new Map<string, string>();
+            for (const topic of topics ?? []) {
+              if (typeof topic.id === 'string' && typeof topic.name === 'string') {
+                namesById.set(topic.id, topic.name);
+              }
+            }
+            legacyTopicNames = topicIds
+              .map(topicId => namesById.get(topicId))
+              .filter((name): name is string => Boolean(name));
+            if (legacyTopicNames.length !== topicIds.length) {
+              console.error('Some legacy booking topic IDs could not be resolved.');
+            }
+          }
+        }
+      }
+      const readingDetails = lineItems.length
+        ? lineItems.map(item => {
+          const topic = isRecord(item.guidance_topics) ? item.guidance_topics : null;
+          const service = isRecord(item.services) ? item.services : null;
+          const slot = isRecord(item.appointment_slots) ? item.appointment_slots : null;
+          const topicName = typeof topic?.name === 'string' ? topic.name : '';
+          const serviceName = typeof service?.name === 'string' ? service.name : '';
+          const isLiveCall = service?.slug === 'live-call';
+          const startTime = formatAppointmentTime(slot?.starts_at);
+          const endTime = formatAppointmentTime(slot?.ends_at);
+          return {
+            name: [topicName, serviceName].filter(Boolean).join(' — ') || 'Reading details unavailable',
+            time: isLiveCall
+              ? startTime && endTime ? `${startTime} – ${endTime} IST` : 'Time unavailable'
+              : 'Not applicable for this reading format',
+            hasAppointment: isLiveCall,
+          };
+        })
+        : (() => {
+          const service = isRecord(booking.services) ? booking.services : null;
+          const slot = isRecord(booking.appointment_slots) ? booking.appointment_slots : null;
+          const isLiveCall = service?.slug === 'live-call';
+          const startTime = formatAppointmentTime(slot?.starts_at);
+          const endTime = formatAppointmentTime(slot?.ends_at);
+          const serviceName = typeof service?.name === 'string' ? service.name : '';
+          return [{
+            name: [legacyTopicNames.join(', '), serviceName].filter(Boolean).join(' — ') || 'Reading details unavailable',
+            time: isLiveCall
+              ? startTime && endTime ? `${startTime} – ${endTime} IST` : 'Time unavailable'
+              : 'Not applicable for this reading format',
+            hasAppointment: isLiveCall,
+          }];
+        })();
+      const bookingId = typeof booking.reference_id === 'string' && booking.reference_id.trim()
+        ? booking.reference_id
+        : 'Unavailable';
+      const customerName = typeof booking.customer_name === 'string' && booking.customer_name.trim()
+        ? booking.customer_name
+        : 'there';
+      const appointmentDate = formatAppointmentDate(booking.selected_date);
+      const readingDetailsHtml = readingDetails
+        .map(reading => `<li>${escapeHtml(reading.name)}<br><span>Time: ${escapeHtml(reading.time)}</span></li>`)
+        .join('');
+      const readingDetailsText = readingDetails
+        .map(reading => `- ${reading.name}\n  Time: ${reading.time}`)
+        .join('\n');
+      const confirmationMessage = readingDetails.some(reading => reading.hasAppointment)
+        ? 'Your slot is reserved. We look forward to welcoming you to TAROHA.'
+        : 'Your reading is reserved. We look forward to welcoming you to TAROHA.';
+      const confirmationHtml = `<p>Hello ${escapeHtml(customerName)},</p><p>Wonderful news! Your payment has been verified, and your tarot reading is officially booked.</p><h2>YOUR BOOKING DETAILS</h2><ul><li><strong>Booking ID:</strong> ${escapeHtml(bookingId)}</li><li><strong>Reading:</strong><ul>${readingDetailsHtml}</ul></li><li><strong>Date:</strong> ${escapeHtml(appointmentDate)}</li></ul><p>${confirmationMessage}</p>`;
+      const confirmationText = `TAROHA\n\nHello ${customerName},\n\nWonderful news! Your payment has been verified, and your tarot reading is officially booked.\n\nYOUR BOOKING DETAILS\n\nBooking ID: ${bookingId}\nReading:\n${readingDetailsText}\nDate: ${appointmentDate}\n\n${confirmationMessage}\n\nWith care,\nTeam TAROHA`;
       const emailError = await attemptWorkflowEmail(
         admin,
         { booking_id: booking.id, payment_id: paymentId, event_type: 'payment_verified' },
         booking.customer_email,
-        `Booking confirmed · ${booking.reference_id}`,
-        emailShell('Your booking is confirmed', `<p>Hello ${escapeHtml(booking.customer_name)},</p><p>Your payment has been verified and booking <strong>${escapeHtml(booking.reference_id)}</strong> is confirmed. Taroha will share any remaining appointment details separately.</p>`),
-        `Your payment has been verified and booking ${booking.reference_id} is confirmed.`,
+        'Your TAROHA Reading is Confirmed ✨',
+        emailShell('Your booking is confirmed! ✨', confirmationHtml, 'Team TAROHA', 'TAROHA'),
+        confirmationText,
       );
       return jsonResponse(200, { ok: true, email_sent: !emailError, email_error: emailError || null });
     }
