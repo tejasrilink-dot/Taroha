@@ -176,6 +176,8 @@ type OfferQuote = {
 };
 
 type AdminBookingRecord = WorkflowBooking & {
+  approved_at?: string | null;
+  rejected_at?: string | null;
   legacy_topic_names?: string[];
   legacy_topic_lookup_error?: string;
   workflow_events?: AdminWorkflowDelivery[];
@@ -1342,6 +1344,39 @@ function BookingRow({
   const submittedPayment = booking.payments?.find(payment => payment.status === 'submitted');
   const verifiedPayment = booking.payments?.find(payment => payment.status === 'verified');
   const failedPayment = booking.payments?.find(payment => payment.status === 'rejected');
+  const paymentEvidence = verifiedPayment ?? submittedPayment;
+  // Older approved bookings predate payment-link delivery tracking. A payment
+  // submission proves the customer reached the private payment page, so show
+  // that link as used instead of leaving the stage misleadingly pending.
+  const paymentLinkStatus = paymentEvidence ? 'used' : paymentLink?.status ?? 'pending';
+  const paymentLinkTimestamp = paymentEvidence?.submitted_at
+    ?? paymentLink?.delivered_at
+    ?? paymentLink?.created_at
+    ?? null;
+  const bookingWorkflowStatus = booking.status === 'confirmed' || booking.status === 'completed'
+    ? booking.status
+    : booking.status === 'awaiting_payment'
+      ? 'awaiting_payment'
+      : booking.status === 'payment_submitted'
+        ? 'payment_submitted'
+        : booking.status === 'rejected' || booking.status === 'cancelled' || booking.status === 'expired'
+          ? booking.status
+          : 'pending';
+  const bookingWorkflowTimestamp = booking.status === 'completed'
+    ? booking.completed_at
+    : booking.status === 'confirmed'
+      ? verifiedPayment?.verified_at ?? booking.approved_at ?? null
+      : booking.status === 'awaiting_payment'
+        ? booking.approved_at ?? null
+        : booking.status === 'payment_submitted'
+          ? submittedPayment?.submitted_at ?? null
+          : booking.status === 'cancelled'
+            ? booking.cancelled_at ?? null
+            : booking.status === 'rejected'
+              ? booking.rejected_at ?? null
+              : ['pending', 'pending_approval'].includes(booking.status)
+                ? booking.created_at
+                : null;
   const legacyTopics = booking.legacy_topic_names ?? (booking.topic_ids ?? []).map(topicId => `Topic unavailable (${topicId})`);
   const legacySlotTime = booking.appointment_slots
     ? `${formatSlotTime(booking.appointment_slots.starts_at)} – ${formatSlotTime(booking.appointment_slots.ends_at)}`
@@ -1371,9 +1406,9 @@ function BookingRow({
     <strong className="booking-amount">{money(Number(booking.total_amount))}<small className="booking-payment-status">{booking.payment_status.replace('_', ' ')}</small></strong>
     <div className="booking-workflow-tracker" aria-label={`Workflow for ${booking.reference_id}`}>
       <WorkflowStep label="Approval email" status={approvalEmail?.status ?? 'pending'} timestamp={approvalEmail?.delivered_at ?? approvalEmail?.created_at} error={approvalEmail?.last_error} />
-      <WorkflowStep label="Payment link" status={paymentLink?.status ?? 'pending'} timestamp={paymentLink?.delivered_at ?? paymentLink?.created_at} error={paymentLink?.last_error} />
+      <WorkflowStep label="Payment link" status={paymentLinkStatus} timestamp={paymentLinkTimestamp} error={paymentEvidence ? null : paymentLink?.last_error} />
       <WorkflowStep label="Payment" status={verifiedPayment ? 'verified' : submittedPayment ? 'pending' : failedPayment ? 'failed' : 'pending'} timestamp={verifiedPayment?.verified_at ?? submittedPayment?.submitted_at ?? failedPayment?.rejected_at ?? null} />
-      <WorkflowStep label="Booking" status={booking.status === 'completed' ? 'completed' : 'pending'} timestamp={booking.completed_at ?? booking.created_at} />
+      <WorkflowStep label="Booking" status={bookingWorkflowStatus} timestamp={bookingWorkflowTimestamp} />
     </div>
     <div className="booking-actions">
       {['pending', 'pending_approval'].includes(booking.status) && <>
@@ -1398,8 +1433,14 @@ function WorkflowStep({ label, status, timestamp, error }: {
   error?: string | null;
 }) {
   const visibleStatus = status === 'sent' ? 'Sent' : status === 'verified' ? 'Verified'
-    : status === 'completed' ? 'Completed' : status === 'failed' ? 'Failed'
-      : status === 'uncertain' ? 'Check status' : 'Pending';
+    : status === 'used' ? 'Used' : status === 'confirmed' ? 'Confirmed'
+      : status === 'completed' ? 'Completed' : status === 'failed' ? 'Failed'
+        : status === 'uncertain' ? 'Check status'
+          : status === 'awaiting_payment' ? 'Awaiting payment'
+            : status === 'payment_submitted' ? 'Awaiting verification'
+              : status === 'rejected' ? 'Declined'
+                : status === 'cancelled' ? 'Cancelled'
+                  : status === 'expired' ? 'Expired' : 'Pending approval';
   return <span className={`workflow-step workflow-step-${status}`} title={error ?? undefined}>
     <strong>{label}</strong><em>{visibleStatus}</em>
     {timestamp && <small>{new Date(timestamp).toLocaleString('en-IN')}</small>}
