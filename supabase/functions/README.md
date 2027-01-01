@@ -13,7 +13,9 @@ These workflow migrations depend on the checked-in base schema and
 only after reviewing the SQL and confirming the target project state. The
 forward-only payment-settings migration removes anonymous access to the UPI
 settings row while preserving administrator reads. Apply it before enabling
-payment links. Then deploy the Edge Function:
+payment links. The explicit send/resend flow also requires
+`20270101010000_track_admin_booking_deliveries.sql` before deploying the Edge
+Function changes:
 
 ```powershell
 supabase functions deploy booking-workflow
@@ -31,9 +33,12 @@ source files or commit them.
 Set `PUBLIC_SITE_URL` to the HTTPS origin serving the frontend; payment links
 use the root URL and the frontend reads the `payment` query parameter there.
 Configure the Gmail Apps Script gateway before enabling customer email.
-Email attempts are recorded in `workflow_email_events`; failed or interrupted
-attempts are visible in the admin Bookings tab. The admin can issue a fresh
-payment link when approval email delivery fails.
+Approval emails, payment-link emails, and payment-confirmation emails are
+recorded in `workflow_email_events`. A service-role-only claim function
+serializes send attempts; pending attempts block duplicates and interrupted
+attempts become `uncertain` instead of being blindly resent. The admin can
+retry failed attempts or intentionally resend a sent/uncertain email from the
+Bookings tab. Payment-link retries rotate the active token before delivery.
 
 The `taroha-payment-proofs` storage bucket is private. The function validates
 image type/size, uploads proofs with server credentials, and returns short-lived

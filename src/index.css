@@ -423,3 +423,21 @@ em { font-style: italic; }
   .founder-story { padding-bottom: 72px; }
   .story-columns { gap: 25px; margin-top: 38px; }
 }
+/* Admin booking workflow feedback and delivery tracking. */
+.admin-action-toast { position: fixed; z-index: 1000; top: 20px; right: 22px; width: min(460px, calc(100vw - 32px)); display: flex; align-items: start; justify-content: space-between; gap: 18px; padding: 16px 18px; background: #fff; border: 1px solid var(--line); box-shadow: 0 14px 40px rgba(20,36,59,.16); color: var(--navy); font-size: 12px; line-height: 1.55; }
+.admin-action-toast-success { border-left: 4px solid #557557; }
+.admin-action-toast-error { border-left: 4px solid #a34f45; }
+.admin-action-toast button { border: 0; background: transparent; color: var(--muted); padding: 0; display: inline-flex; }
+.booking-workflow-tracker { grid-column: 1 / -1; display: grid; grid-template-columns: repeat(4, minmax(0, 1fr)); gap: 8px; padding-top: 13px; border-top: 1px solid #eeeae4; }
+.workflow-step { display: flex; flex-direction: column; gap: 3px; min-width: 0; font-size: 9px; color: var(--muted); }
+.workflow-step strong { color: var(--navy); font-size: 9px; font-weight: 600; }
+.workflow-step em { width: fit-content; padding: 3px 6px; background: #f0f1f2; color: #5f6870; font-style: normal; text-transform: uppercase; letter-spacing: .04em; font-size: 8px; }
+.workflow-step-sent em, .workflow-step-verified em, .workflow-step-completed em { background: #e5eee5; color: #557557; }
+.workflow-step-failed em, .workflow-step-uncertain em { background: #f5e5d6; color: #995e43; }
+.workflow-step small, .delivery-action small { font-size: 8px; line-height: 1.35; overflow-wrap: anywhere; }
+.workflow-step-error, .delivery-action-error { color: #995e43 !important; }
+.delivery-action { display: inline-flex; flex-direction: column; align-items: flex-start; gap: 4px; max-width: 190px; }
+.delivery-action button:disabled { opacity: .55; cursor: wait; border-bottom-color: transparent; }
+@media (max-width: 760px) {
+  .booking-workflow-tracker { grid-template-columns: repeat(2, minmax(0, 1fr)); }
+}

@@ -1,6 +1,7 @@
 import { useCallback, useEffect, useState, type FormEvent } from 'react';
 import { AlertCircle, CheckCircle2, Clock3, LoaderCircle, Upload, X } from 'lucide-react';
 import { supabase } from '@/lib/supabase';
+import { parsePaymentTotals } from '@/lib/paymentTotals';
 import {
   compareWorkflowEmailEventTimestamps,
   getUnresolvedWorkflowEmailEvents,
@@ -50,6 +51,8 @@ export type WorkflowBooking = BookingRecord & {
     utr_reference: string;
     amount: number;
     submitted_at: string;
+    verified_at?: string | null;
+    rejected_at?: string | null;
   }>;
   booking_line_items?: Array<{
     id: string;
@@ -67,16 +70,24 @@ function isRecord(value: unknown): value is Record<string, unknown> {
   return typeof value === 'object' && value !== null && !Array.isArray(value);
 }
 
-function messageOf(error: unknown, fallback: string) {
+async function messageOf(error: unknown, fallback: string) {
+  if (isRecord(error) && error.context instanceof Response) {
+    try {
+      const payload: unknown = await error.context.clone().json();
+      if (isRecord(payload) && typeof payload.error === 'string' && payload.error.trim()) {
+        return payload.error;
+      }
+    } catch {
+      // Some platform errors do not include a JSON response body.
+    }
+  }
   return error instanceof Error && error.message ? error.message : fallback;
 }
 
 function parsePaymentDetails(value: Record<string, unknown>): PaymentDetails | null {
-  if (typeof value.reference_id !== 'string'
-    || !Number.isFinite(Number(value.original_total_amount))
-    || !Number.isFinite(Number(value.discount_amount))
-    || (value.offer_code !== null && typeof value.offer_code !== 'string')
-    || !Number.isFinite(Number(value.total_amount))
+  const totals = parsePaymentTotals(value);
+  if (!totals
+    || typeof value.reference_id !== 'string'
     || typeof value.booking_status !== 'string'
     || typeof value.payment_status !== 'string'
     || typeof value.selected_date !== 'string'
@@ -114,10 +125,7 @@ function parsePaymentDetails(value: Record<string, unknown>): PaymentDetails | n
   }
   return {
     reference_id: value.reference_id,
-    original_total_amount: Number(value.original_total_amount),
-    discount_amount: Number(value.discount_amount),
-    offer_code: typeof value.offer_code === 'string' ? value.offer_code : null,
-    total_amount: Number(value.total_amount),
+    ...totals,
     booking_status: value.booking_status,
     payment_status: value.payment_status,
     selected_date: value.selected_date,
@@ -216,7 +224,7 @@ export function BookingPaymentPage({ token, onReturnHome }: { token: string; onR
       }
       setDetails(parsed);
     } catch (loadError) {
-      setError(messageOf(loadError, 'Payment instructions could not be loaded.'));
+      setError(await messageOf(loadError, 'Payment instructions could not be loaded.'));
     } finally {
       setLoading(false);
     }
@@ -249,7 +257,7 @@ export function BookingPaymentPage({ token, onReturnHome }: { token: string; onR
       setEmailWarning(typeof data.email_error === 'string' ? data.email_error : '');
       setDetails(current => current ? { ...current, booking_status: 'payment_submitted', payment_status: 'submitted' } : current);
     } catch (submitError) {
-      setError(messageOf(submitError, 'Payment details could not be submitted. Please try again.'));
+      setError(await messageOf(submitError, 'Payment details could not be submitted. Please try again.'));
     } finally {
       setSubmitting(false);
     }
@@ -314,7 +322,7 @@ export function BookingWorkflowModal({
   booking: WorkflowBooking;
   mode: WorkflowModalMode;
   onClose: () => void;
-  onDone: () => void;
+  onDone: (notice?: { type: 'success' | 'error'; message: string }) => void;
 }) {
   const payment = booking.payments?.find(item => item.status === 'submitted');
   const paymentId = payment?.id;
@@ -339,7 +347,7 @@ export function BookingWorkflowModal({
         const data = await invokeWorkflow('admin_payment_details', { payment_id: paymentId });
         if (active && isRecord(data.payment)) setPaymentDetails(data.payment as PaymentReview);
       } catch (loadError) {
-        if (active) setError(messageOf(loadError, 'Payment details could not be loaded.'));
+        if (active) setError(await messageOf(loadError, 'Payment details could not be loaded.'));
       } finally {
         if (active) setLoading(false);
       }
@@ -348,28 +356,34 @@ export function BookingWorkflowModal({
     return () => { active = false; };
   }, [mode, paymentId]);
 
-  const run = async (action: string, values: Record<string, unknown>) => {
+  const run = async (action: string, values: Record<string, unknown>, successMessage: string) => {
     setSaving(true);
     setError('');
     try {
       const data = await invokeWorkflow(action, values);
       const warning = typeof data.email_error === 'string' ? data.email_error : '';
       setEmailWarning(warning);
-      onDone();
-      if (!warning) onClose();
+      onDone({
+        type: 'success',
+        message: warning ? `${successMessage} Follow-up email: ${warning}` : successMessage,
+      });
+      onClose();
     } catch (actionError) {
-      setError(messageOf(actionError, 'The booking update could not be saved.'));
+      const message = await messageOf(actionError, 'The booking update could not be saved.');
+      setError(message);
+      onDone({ type: 'error', message });
     } finally {
       setSaving(false);
     }
   };
 
   const submit = () => {
-    if (mode === 'approve') void run('admin_approve_request', { booking_id: booking.id, note });
-    if (mode === 'reject_request') void run('admin_reject_request', { booking_id: booking.id, reason });
+    if (saving) return;
+    if (mode === 'approve') void run('admin_approve_request', { booking_id: booking.id, note }, 'Booking approved. Send the approval email and payment link as separate steps.');
+    if (mode === 'reject_request') void run('admin_reject_request', { booking_id: booking.id, reason }, 'Booking request declined.');
     if (mode === 'review_payment' && payment) {
-      if (reason.trim()) void run('admin_reject_payment', { payment_id: payment.id, reason });
-      else void run('admin_verify_payment', { payment_id: payment.id });
+      if (reason.trim()) void run('admin_reject_payment', { payment_id: payment.id, reason }, 'Payment marked Failed.');
+      else void run('admin_verify_payment', { payment_id: payment.id }, 'Payment Verified ✓ Booking confirmed.');
     }
   };
 
@@ -379,7 +393,7 @@ export function BookingWorkflowModal({
       <p className="eyebrow">{booking.reference_id}</p>
       <h2 id="workflow-modal-title">{title}</h2>
       <p className="workflow-customer">{booking.customer_name} · {booking.customer_email} · {money(Number(booking.total_amount))}</p>
-      {mode === 'approve' && <><p>Approving reserves the selected appointment slots and sends a private payment link to the customer. The booking will remain unconfirmed until a payment is verified.</p><label>Note for your records <span className="optional">optional</span><textarea rows={3} value={note} onChange={event => setNote(event.target.value)} maxLength={1000} /></label></>}
+      {mode === 'approve' && <><p>Approving reserves the selected appointment slots. You can send the approval email and private UPI payment link as separate tracked actions after approval. The booking remains unconfirmed until payment is verified.</p><label>Note for your records <span className="optional">optional</span><textarea rows={3} value={note} onChange={event => setNote(event.target.value)} maxLength={1000} /></label></>}
       {mode === 'reject_request' && <><p>Declining releases the request without changing its appointment records.</p><label>Reason to share with the customer <span className="optional">optional</span><textarea rows={3} value={reason} onChange={event => setReason(event.target.value)} maxLength={1000} /></label></>}
       {mode === 'review_payment' && <div className="payment-review-details">
         {loading ? <div className="loading-state"><LoaderCircle className="spin" size={18} /> Loading payment proof…</div>
@@ -455,7 +469,7 @@ export function PaymentSettingsAdmin() {
       setQrFile(null);
       setFeedback({ type: 'success', text: 'UPI payment settings saved.' });
     } catch (saveError) {
-      setFeedback({ type: 'error', text: messageOf(saveError, 'Payment settings could not be saved.') });
+      setFeedback({ type: 'error', text: await messageOf(saveError, 'Payment settings could not be saved.') });
     } finally {
       setSaving(false);
     }
@@ -581,7 +595,7 @@ export function EmailDeliveryFailures({ refreshKey }: { refreshKey: number }) {
         setFailures(getUnresolvedWorkflowEmailEvents(events));
       } catch (loadError) {
         if (active) {
-          setError(messageOf(loadError, 'Email delivery status could not be loaded.'));
+          setError(await messageOf(loadError, 'Email delivery status could not be loaded.'));
           setFailures([]);
         }
       } finally {

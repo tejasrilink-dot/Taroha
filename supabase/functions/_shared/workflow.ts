@@ -79,6 +79,7 @@ type EmailEvent = {
   booking_id: string;
   payment_id?: string | null;
   event_type: string;
+  delivery_id?: string;
 };
 
 export async function sendWorkflowEmail(
@@ -89,13 +90,14 @@ export async function sendWorkflowEmail(
   html: string,
   text: string,
 ) {
-  const pendingQuery = admin
+  let pendingQuery = admin
     .from('workflow_email_events')
     .select('id')
     .eq('booking_id', event.booking_id)
-    .eq('event_type', event.event_type)
-    .eq('status', 'pending');
-  if (event.payment_id) pendingQuery.eq('payment_id', event.payment_id);
+    .eq('event_type', event.event_type);
+  if (event.delivery_id) pendingQuery = pendingQuery.eq('id', event.delivery_id);
+  else pendingQuery = pendingQuery.eq('status', 'pending');
+  if (event.payment_id) pendingQuery = pendingQuery.eq('payment_id', event.payment_id);
   const { data: pendingEvent, error: pendingError } = await pendingQuery
     .order('created_at', { ascending: false })
     .limit(1)
@@ -119,6 +121,7 @@ export async function sendWorkflowEmail(
   }
 
   let deliveryError = '';
+  let deliveryStatus: 'sent' | 'failed' | 'uncertain' = 'failed';
   const gatewayUrl = Deno.env.get('GMAIL_GATEWAY_URL');
   const gatewaySecret = Deno.env.get('GMAIL_GATEWAY_SECRET');
 
@@ -162,9 +165,12 @@ export async function sendWorkflowEmail(
             : responseText.slice(0, 500);
 
         deliveryError = `Gmail gateway failed (${response.status}): ${detail}`;
+      } else {
+        deliveryStatus = 'sent';
       }
     } catch (error) {
-      deliveryError = `Gmail email delivery failed: ${
+      deliveryStatus = 'uncertain';
+      deliveryError = `Email delivery status is unknown because the gateway did not return a response: ${
         error instanceof Error ? error.message : 'network error'
       }`;
     }
@@ -173,7 +179,7 @@ export async function sendWorkflowEmail(
   const { error: updateError } = await admin
     .from('workflow_email_events')
     .update({
-      status: deliveryError ? 'failed' : 'sent',
+      status: deliveryError ? deliveryStatus : 'sent',
       last_error: deliveryError || null,
       delivered_at: deliveryError ? null : new Date().toISOString(),
     })

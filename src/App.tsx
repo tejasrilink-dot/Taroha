@@ -178,7 +178,33 @@ type OfferQuote = {
 type AdminBookingRecord = WorkflowBooking & {
   legacy_topic_names?: string[];
   legacy_topic_lookup_error?: string;
+  workflow_events?: AdminWorkflowDelivery[];
 };
+
+type AdminWorkflowDelivery = {
+  id: string;
+  booking_id: string;
+  event_type: string;
+  status: 'pending' | 'sent' | 'failed' | 'uncertain';
+  action_request_id: string | null;
+  last_error: string | null;
+  created_at: string;
+  delivered_at: string | null;
+};
+
+type DeliveryKind = 'approval' | 'payment_link';
+
+async function edgeFunctionErrorMessage(error: unknown, fallback: string) {
+  if (isRecord(error) && error.context instanceof Response) {
+    try {
+      const payload: unknown = await error.context.clone().json();
+      if (isRecord(payload) && typeof payload.error === 'string' && payload.error.trim()) return payload.error;
+    } catch {
+      // Some gateway failures do not return JSON.
+    }
+  }
+  return getErrorMessage(error, fallback);
+}
 
 function parseBookingReceipt(value: unknown): Omit<BookingReceipt, 'reference_id' | 'total_amount' | 'payment_status'> | null {
   if (!isRecord(value) || typeof value.selected_date !== 'string'
@@ -980,6 +1006,9 @@ function AdminPage({ session, sessionStatus, sessionError, retrySessionCheck, on
   const [loggingOut, setLoggingOut] = useState(false);
   const [workflowModal, setWorkflowModal] = useState<{ booking: AdminBookingRecord; mode: WorkflowModalMode } | null>(null);
   const [workflowNotice, setWorkflowNotice] = useState('');
+  const [workflowToast, setWorkflowToast] = useState<{ type: 'success' | 'error'; message: string } | null>(null);
+  const [deliveryBusy, setDeliveryBusy] = useState<Record<string, boolean>>({});
+  const deliveryLocks = useRef(new Set<string>());
   const [workflowRefresh, setWorkflowRefresh] = useState(0);
   const userId = session?.user.id;
   useEffect(() => {
@@ -1036,10 +1065,19 @@ function AdminPage({ session, sessionStatus, sessionError, retrySessionCheck, on
           if (active) setWorkflowNotice(`Expired reservation cleanup could not run: ${typeof cleanupResult.error === 'string' ? cleanupResult.error : 'Unknown error'}`);
         }
         const [bookingsResult, topicsResult] = await Promise.all([
-          supabase.from('bookings').select('*, services(name, slug), appointment_slots(starts_at, ends_at), payments(id, utr_reference, amount, status, submitted_at), booking_line_items(id, booking_id, topic_id, service_id, reading_order, price_at_booking, question, additional_context, slot_id, guidance_topics(name), services(name, slug, duration_minutes), appointment_slots(starts_at, ends_at))').order('created_at', { ascending: false }),
+          supabase.from('bookings').select('*, services(name, slug), appointment_slots(starts_at, ends_at), payments(id, utr_reference, amount, status, submitted_at, verified_at, rejected_at), booking_line_items(id, booking_id, topic_id, service_id, reading_order, price_at_booking, question, additional_context, slot_id, guidance_topics(name), services(name, slug, duration_minutes), appointment_slots(starts_at, ends_at))').order('created_at', { ascending: false }),
           supabase.from('guidance_topics').select('id, name'),
         ]);
         if (bookingsResult.error) throw bookingsResult.error;
+        const bookingIds = (bookingsResult.data ?? []).map(booking => booking.id);
+        const deliveryResult = bookingIds.length
+          ? await supabase.from('workflow_email_events')
+            .select('id, booking_id, event_type, status, action_request_id, last_error, created_at, delivered_at')
+            .in('booking_id', bookingIds)
+            .order('created_at', { ascending: true })
+            .order('id', { ascending: true })
+          : { data: [], error: null };
+        if (deliveryResult.error) throw deliveryResult.error;
         if (active) {
           const names: Record<string, string> = {};
           if (!topicsResult.error) {
@@ -1048,8 +1086,13 @@ function AdminPage({ session, sessionStatus, sessionError, retrySessionCheck, on
           const topicLookupError = topicsResult.error
             ? getErrorMessage(topicsResult.error, 'Legacy booking topic names could not be loaded.')
             : undefined;
+          const deliveryByBooking = new Map<string, AdminWorkflowDelivery[]>();
+          for (const event of (deliveryResult.data ?? []) as AdminWorkflowDelivery[]) {
+            deliveryByBooking.set(event.booking_id, [...(deliveryByBooking.get(event.booking_id) ?? []), event]);
+          }
           setBookings((bookingsResult.data ?? []).map(booking => ({
             ...booking,
+            workflow_events: deliveryByBooking.get(booking.id) ?? [],
             legacy_topic_names: (booking.topic_ids ?? []).map((topicId: string) => names[topicId] ?? `Topic unavailable (${topicId})`),
             legacy_topic_lookup_error: topicLookupError,
           })) as AdminBookingRecord[]);
@@ -1086,31 +1129,82 @@ function AdminPage({ session, sessionStatus, sessionError, retrySessionCheck, on
     }).eq('id', id).select('id').maybeSingle();
     if (error) {
       setWorkflowNotice(`Booking update failed: ${error.message}`);
+      setWorkflowToast({ type: 'error', message: `Booking update failed: ${error.message}` });
       return;
     }
     if (!data) {
       setWorkflowNotice('No booking was updated. Confirm that your signed-in account is an administrator.');
+      setWorkflowToast({ type: 'error', message: 'No booking was updated. Confirm administrator access and retry.' });
       return;
     }
-    setWorkflowNotice(status === 'confirmed'
+    const message = status === 'completed' ? 'Booking marked Completed ✓.' : status === 'confirmed'
       ? 'Legacy manual confirmation updated the parent booking only; it did not create a verified payments record.'
-      : 'Booking status updated.');
+      : 'Booking status updated.';
+    setWorkflowNotice(message);
+    setWorkflowToast({ type: 'success', message });
     refresh();
   };
-  const resendPaymentLink = async (booking: AdminBookingRecord) => {
-    setWorkflowNotice('');
-    const { data, error } = await supabase.functions.invoke('booking-workflow', {
-      body: { action: 'admin_resend_approval', booking_id: booking.id },
-    });
-    if (error || !isRecord(data) || data.ok !== true) {
-      setWorkflowNotice(`Payment link could not be sent: ${error?.message ?? (isRecord(data) && typeof data.error === 'string' ? data.error : 'Unknown error')}`);
-      return;
+  const sendBookingDelivery = async (booking: AdminBookingRecord, kind: DeliveryKind, resend: boolean) => {
+    const lockKey = `${booking.id}:${kind}`;
+    if (deliveryLocks.current.has(lockKey)) return;
+    const eventType = kind === 'approval' ? 'request_approved' : 'payment_link';
+    const previous = [...(booking.workflow_events ?? [])].reverse().find(event => event.event_type === eventType);
+    if (resend && previous?.status === 'sent') {
+      const details = kind === 'payment_link' ? ' The current payment link will be revoked.' : '';
+      if (!window.confirm(`Resend the ${kind === 'approval' ? 'approval email' : 'payment link'} to ${booking.customer_email}?${details}`)) return;
     }
-    setWorkflowNotice(typeof data.email_error === 'string'
-      ? `Payment link was rotated but email delivery failed: ${data.email_error}`
-      : 'A new private payment link was sent to the customer.');
-    setWorkflowRefresh(version => version + 1);
-    refresh();
+    const deliveryMayBeUncertain = previous?.status === 'uncertain'
+      || (previous?.status === 'pending' && Boolean(previous.action_request_id)
+        && Date.now() - Date.parse(previous.created_at) >= 5 * 60 * 1000);
+    if (resend && deliveryMayBeUncertain) {
+      const details = kind === 'payment_link' ? ' The current payment link will be rotated.' : '';
+      if (!window.confirm(`The last delivery result is uncertain. Check with the customer before continuing. Resend anyway?${details}`)) return;
+    }
+    deliveryLocks.current.add(lockKey);
+    setDeliveryBusy(current => ({ ...current, [lockKey]: true }));
+    const title = kind === 'approval' ? 'approval email' : 'payment link';
+    setWorkflowToast(null);
+    setWorkflowNotice('');
+    try {
+      const { data, error } = await supabase.functions.invoke('booking-workflow', {
+        body: {
+          action: kind === 'approval' ? 'admin_send_approval_email' : 'admin_send_payment_link',
+          booking_id: booking.id,
+          request_id: crypto.randomUUID(),
+          resend,
+        },
+      });
+      if (error) throw new Error(await edgeFunctionErrorMessage(error, `${title} could not be sent.`));
+      if (!isRecord(data) || data.ok !== true || typeof data.delivery_status !== 'string') {
+        throw new Error(isRecord(data) && typeof data.error === 'string' ? data.error : `${title} delivery status could not be confirmed.`);
+      }
+      if (data.delivery_status === 'sent') {
+        const deliveredAt = typeof data.delivered_at === 'string'
+          ? new Date(data.delivered_at).toLocaleString('en-IN')
+          : 'time unavailable';
+        const message = `${kind === 'approval' ? 'Approval email' : 'Payment link'} sent ✓ (${deliveredAt}).`;
+        setWorkflowNotice(message);
+        setWorkflowToast({ type: 'success', message });
+      } else {
+        const failure = typeof data.email_error === 'string' && data.email_error
+          ? data.email_error
+          : `Delivery status: ${data.delivery_status}.`;
+        const message = `${kind === 'approval' ? 'Approval email' : 'Payment link'} ${data.delivery_status}: ${failure}`;
+        setWorkflowNotice(message);
+        setWorkflowToast({ type: 'error', message });
+      }
+      setWorkflowRefresh(version => version + 1);
+      refresh();
+    } catch (error) {
+      const message = await edgeFunctionErrorMessage(error, `${title} could not be sent.`);
+      setWorkflowNotice(`${kind === 'approval' ? 'Approval email' : 'Payment link'} failed: ${message}`);
+      setWorkflowToast({ type: 'error', message: `${title} failed: ${message}` });
+      setWorkflowRefresh(version => version + 1);
+      refresh();
+    } finally {
+      deliveryLocks.current.delete(lockKey);
+      setDeliveryBusy(current => ({ ...current, [lockKey]: false }));
+    }
   };
   const toggleDay = async (day: AvailabilityDay) => {
     const { data, error } = await supabase.from('availability_days').update({ is_open: !day.is_open }).eq('id', day.id).select('id').maybeSingle();
@@ -1131,7 +1225,14 @@ function AdminPage({ session, sessionStatus, sessionError, retrySessionCheck, on
   };
   const tabItems = [{ key: 'overview', label: 'Overview', icon: LayoutDashboard }, { key: 'bookings', label: 'Bookings', icon: BookOpenText }, { key: 'availability', label: 'Availability', icon: CalendarDays }, { key: 'slots', label: 'Live-call slots', icon: Clock3 }, { key: 'payments', label: 'Payment setup', icon: WalletCards }, { key: 'offers', label: 'Manage Offer', icon: Sparkles }, { key: 'reviews', label: 'Reviews', icon: Star }, { key: 'content', label: 'Website content', icon: Pencil }];
   const openWorkflow = (booking: AdminBookingRecord, mode: WorkflowModalMode) => setWorkflowModal({ booking, mode });
-  const refreshWorkflow = () => { setWorkflowRefresh(version => version + 1); refresh(); };
+  const refreshWorkflow = (notice?: { type: 'success' | 'error'; message: string }) => {
+    setWorkflowRefresh(version => version + 1);
+    refresh();
+    if (notice) {
+      setWorkflowNotice(notice.message);
+      setWorkflowToast(notice);
+    }
+  };
   return <main className="admin-shell">
     <div className="admin-layout">
       <aside className="admin-sidebar">
@@ -1151,7 +1252,11 @@ function AdminPage({ session, sessionStatus, sessionError, retrySessionCheck, on
           <div><p className="eyebrow">Taroha / private dashboard</p><h1>{tabItems.find(item => item.key === tab)?.label}</h1></div>
           <button className="admin-view-site" onClick={() => window.location.hash = 'home'}><ExternalLink size={15} /> View website</button>
         </div>
-        {workflowNotice && <p className={workflowNotice.toLowerCase().includes('failed') || workflowNotice.toLowerCase().includes('could not') ? 'form-error workflow-notice' : 'form-message workflow-notice'} role="status">{workflowNotice}</p>}
+        {workflowToast && <div className={`admin-action-toast admin-action-toast-${workflowToast.type}`} role={workflowToast.type === 'error' ? 'alert' : 'status'} aria-live="polite">
+          <span>{workflowToast.message}</span>
+          <button type="button" onClick={() => setWorkflowToast(null)} aria-label="Dismiss notification"><X size={16} /></button>
+        </div>}
+        {workflowNotice && <p className={workflowToast?.type === 'error' || workflowNotice.toLowerCase().includes('failed') || workflowNotice.toLowerCase().includes('could not') || workflowNotice.toLowerCase().includes('uncertain') ? 'form-error workflow-notice' : 'form-message workflow-notice'} role="status">{workflowNotice}</p>}
         {tab === 'overview' && <div className="admin-content">
           <div className="stat-grid">
             <StatCard label="Pending approval" value={counts.pending} icon={<Clock3 size={18} />} tone="sand" />
@@ -1162,7 +1267,7 @@ function AdminPage({ session, sessionStatus, sessionError, retrySessionCheck, on
           <div className="admin-two-col">
             <div className="admin-panel">
               <div className="panel-heading"><div><p className="eyebrow">Latest requests</p><h2>Bookings to look at</h2></div><button className="text-link" onClick={() => setTab('bookings')}>View all <ArrowRight size={14} /></button></div>
-              {bookingLoadError ? <p className="booking-load-error" role="alert">{bookingLoadError}</p> : bookings.slice(0, 5).map(booking => <BookingRow key={booking.id} booking={booking} onUpdate={updateBooking} onWorkflow={openWorkflow} onResendPaymentLink={resendPaymentLink} />)}
+              {bookingLoadError ? <p className="booking-load-error" role="alert">{bookingLoadError}</p> : bookings.slice(0, 5).map(booking => <BookingRow key={booking.id} booking={booking} onUpdate={updateBooking} onWorkflow={openWorkflow} onDelivery={sendBookingDelivery} deliveryBusy={deliveryBusy} />)}
               {!loading && !bookingLoadError && !bookings.length && <EmptyAdmin text="New booking requests will appear here." />}
             </div>
             <div className="admin-panel">
@@ -1192,7 +1297,7 @@ function AdminPage({ session, sessionStatus, sessionError, retrySessionCheck, on
             <div className="booking-table-head"><span>Customer</span><span>Reading</span><span>Date</span><span>Status</span><span>Amount</span><span>Action</span></div>
             {loading ? <div className="loading-state"><LoaderCircle className="spin" size={20} /> Loading bookings…</div>
               : bookingLoadError ? <p className="booking-load-error" role="alert">{bookingLoadError}</p>
-                : filteredBookings.length ? filteredBookings.map(booking => <BookingRow key={booking.id} booking={booking} onUpdate={updateBooking} onWorkflow={openWorkflow} onResendPaymentLink={resendPaymentLink} detailed />)
+                : filteredBookings.length ? filteredBookings.map(booking => <BookingRow key={booking.id} booking={booking} onUpdate={updateBooking} onWorkflow={openWorkflow} onDelivery={sendBookingDelivery} deliveryBusy={deliveryBusy} detailed />)
                   : <EmptyAdmin text="No bookings match this view." />}
           </div>
         </div>}
@@ -1219,16 +1324,24 @@ function BookingRow({
   booking,
   onUpdate,
   onWorkflow,
-  onResendPaymentLink,
+  onDelivery,
+  deliveryBusy,
   detailed = false,
 }: {
   booking: AdminBookingRecord;
   onUpdate: (id: string, status: BookingRecord['status']) => void;
   onWorkflow?: (booking: AdminBookingRecord, mode: WorkflowModalMode) => void;
-  onResendPaymentLink?: (booking: AdminBookingRecord) => void;
+  onDelivery: (booking: AdminBookingRecord, kind: DeliveryKind, resend: boolean) => void;
+  deliveryBusy: Record<string, boolean>;
   detailed?: boolean;
 }) {
   const lineItems = [...(booking.booking_line_items ?? [])].sort((a, b) => a.reading_order - b.reading_order);
+  const latestEvent = (eventType: string) => [...(booking.workflow_events ?? [])].reverse().find(event => event.event_type === eventType);
+  const approvalEmail = latestEvent('request_approved');
+  const paymentLink = latestEvent('payment_link');
+  const submittedPayment = booking.payments?.find(payment => payment.status === 'submitted');
+  const verifiedPayment = booking.payments?.find(payment => payment.status === 'verified');
+  const failedPayment = booking.payments?.find(payment => payment.status === 'rejected');
   const legacyTopics = booking.legacy_topic_names ?? (booking.topic_ids ?? []).map(topicId => `Topic unavailable (${topicId})`);
   const legacySlotTime = booking.appointment_slots
     ? `${formatSlotTime(booking.appointment_slots.starts_at)} – ${formatSlotTime(booking.appointment_slots.ends_at)}`
@@ -1256,6 +1369,12 @@ function BookingRow({
     </div>
     <span className={`status-pill status-${booking.status}`}>{booking.status.replace(/_/g, ' ')}</span>
     <strong className="booking-amount">{money(Number(booking.total_amount))}<small className="booking-payment-status">{booking.payment_status.replace('_', ' ')}</small></strong>
+    <div className="booking-workflow-tracker" aria-label={`Workflow for ${booking.reference_id}`}>
+      <WorkflowStep label="Approval email" status={approvalEmail?.status ?? 'pending'} timestamp={approvalEmail?.delivered_at ?? approvalEmail?.created_at} error={approvalEmail?.last_error} />
+      <WorkflowStep label="Payment link" status={paymentLink?.status ?? 'pending'} timestamp={paymentLink?.delivered_at ?? paymentLink?.created_at} error={paymentLink?.last_error} />
+      <WorkflowStep label="Payment" status={verifiedPayment ? 'verified' : submittedPayment ? 'pending' : failedPayment ? 'failed' : 'pending'} timestamp={verifiedPayment?.verified_at ?? submittedPayment?.submitted_at ?? failedPayment?.rejected_at ?? null} />
+      <WorkflowStep label="Booking" status={booking.status === 'completed' ? 'completed' : 'pending'} timestamp={booking.completed_at ?? booking.created_at} />
+    </div>
     <div className="booking-actions">
       {['pending', 'pending_approval'].includes(booking.status) && <>
         <button onClick={() => onWorkflow?.(booking, 'approve')}>Approve request</button>
@@ -1263,12 +1382,53 @@ function BookingRow({
         {!lineItems.length && <button className="legacy-manual-confirm" onClick={() => onUpdate(booking.id, 'confirmed')}>Manual confirm (legacy)</button>}
       </>}
       {['awaiting_payment', 'payment_submitted'].includes(booking.status) && booking.payments?.some(payment => payment.status === 'submitted') && <button onClick={() => onWorkflow?.(booking, 'review_payment')}>Review payment</button>}
-      {booking.status === 'awaiting_payment' && !booking.payments?.some(payment => payment.status === 'submitted') && <button onClick={() => onResendPaymentLink?.(booking)}>Send payment link</button>}
+      {['awaiting_payment', 'payment_submitted', 'confirmed', 'completed'].includes(booking.status) && <DeliveryAction kind="approval" booking={booking} event={approvalEmail} busy={Boolean(deliveryBusy[`${booking.id}:approval`])} onDelivery={onDelivery} />}
+      {booking.status === 'awaiting_payment' && !submittedPayment && <DeliveryAction kind="payment_link" booking={booking} event={paymentLink} busy={Boolean(deliveryBusy[`${booking.id}:payment_link`])} onDelivery={onDelivery} />}
       {booking.status === 'awaiting_payment' && !lineItems.length && <button className="legacy-manual-confirm" onClick={() => onUpdate(booking.id, 'confirmed')}>Manual confirm (legacy)</button>}
       {booking.status === 'confirmed' && <button onClick={() => onUpdate(booking.id, 'completed')}>Complete</button>}
       {['pending', 'pending_approval', 'awaiting_payment'].includes(booking.status) && <button className="booking-cancel" onClick={() => onUpdate(booking.id, 'cancelled')}>Cancel</button>}
     </div>
   </div>;
+}
+
+function WorkflowStep({ label, status, timestamp, error }: {
+  label: string;
+  status: string;
+  timestamp?: string | null;
+  error?: string | null;
+}) {
+  const visibleStatus = status === 'sent' ? 'Sent' : status === 'verified' ? 'Verified'
+    : status === 'completed' ? 'Completed' : status === 'failed' ? 'Failed'
+      : status === 'uncertain' ? 'Check status' : 'Pending';
+  return <span className={`workflow-step workflow-step-${status}`} title={error ?? undefined}>
+    <strong>{label}</strong><em>{visibleStatus}</em>
+    {timestamp && <small>{new Date(timestamp).toLocaleString('en-IN')}</small>}
+    {error && <small className="workflow-step-error">{error}</small>}
+  </span>;
+}
+
+function DeliveryAction({ kind, booking, event, busy, onDelivery }: {
+  kind: DeliveryKind;
+  booking: AdminBookingRecord;
+  event: AdminWorkflowDelivery | undefined;
+  busy: boolean;
+  onDelivery: (booking: AdminBookingRecord, kind: DeliveryKind, resend: boolean) => void;
+}) {
+  const title = kind === 'approval' ? 'approval email' : 'payment link';
+  const sent = event?.status === 'sent';
+  const failed = event?.status === 'failed';
+  const stalePending = event?.status === 'pending' && Boolean(event.action_request_id)
+    && Date.now() - Date.parse(event.created_at) >= 5 * 60 * 1000;
+  const uncertain = event?.status === 'uncertain' || stalePending;
+  const inFlight = busy || (event?.status === 'pending' && Boolean(event.action_request_id) && !stalePending);
+  const buttonLabel = inFlight ? 'Sending…' : sent ? `Resend ${title}` : failed ? `Retry ${title}`
+    : uncertain ? `Resend ${title}` : `Send ${title}`;
+  return <span className="delivery-action">
+    <button type="button" disabled={inFlight} onClick={() => onDelivery(booking, kind, sent || uncertain || failed)}>{buttonLabel}</button>
+    {failed && event?.last_error && <small className="delivery-action-error">Failed: {event.last_error}</small>}
+    {uncertain && <small className="delivery-action-error">Delivery result is uncertain. Check before resending.</small>}
+    {sent && event?.delivered_at && <small>Sent {new Date(event.delivered_at).toLocaleString('en-IN')}</small>}
+  </span>;
 }
 function EmptyAdmin({ text }: { text: string }) { return <div className="empty-admin"><Sparkles size={20} /><span>{text}</span></div>; }
 

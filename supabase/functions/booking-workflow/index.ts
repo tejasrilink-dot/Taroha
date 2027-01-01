@@ -117,9 +117,26 @@ async function paymentDetails(admin: ReturnType<typeof serviceClient>, token: st
 
 function sendApprovalEmail(
   admin: ReturnType<typeof serviceClient>,
+  booking: { id: string; reference_id: string; customer_name: string; customer_email: string },
+  deliveryId: string,
+) {
+  const content = `<p>Hello ${escapeHtml(booking.customer_name)},</p><p>Your booking request <strong>${escapeHtml(booking.reference_id)}</strong> has been approved. Your booking will be confirmed after Taroha verifies your payment.</p><p>Taroha will send your secure UPI payment instructions in a separate email.</p>`;
+  return attemptWorkflowEmail(
+    admin,
+    { booking_id: booking.id, event_type: 'request_approved', delivery_id: deliveryId },
+    booking.customer_email,
+    `Your Taroha request is approved · ${booking.reference_id}`,
+    emailShell('Your request is approved', content),
+    `Hello ${booking.customer_name}, your booking ${booking.reference_id} is approved. Taroha will send your secure UPI payment instructions separately. Your booking is confirmed after payment verification.`,
+  );
+}
+
+function sendPaymentLinkEmail(
+  admin: ReturnType<typeof serviceClient>,
   booking: { id: string; reference_id: string; customer_name: string; customer_email: string; total_amount: number },
   link: string,
   expiresAt: string,
+  deliveryId: string,
 ) {
   const deadline = new Date(expiresAt).toLocaleString('en-IN', {
     dateStyle: 'medium',
@@ -129,12 +146,59 @@ function sendApprovalEmail(
   const content = `<p>Hello ${escapeHtml(booking.customer_name)},</p><p>Your booking request <strong>${escapeHtml(booking.reference_id)}</strong> has been approved. Complete the combined payment of <strong>₹${Number(booking.total_amount).toLocaleString('en-IN')}</strong> using the secure link below.</p><p><a href="${escapeHtml(link)}" style="display:inline-block;padding:12px 18px;background:#423a33;color:#fff;text-decoration:none">View payment instructions</a></p><p>Please submit your UTR/reference and payment screenshot before <strong>${escapeHtml(deadline)}</strong>. Your booking is confirmed only after Taroha verifies the payment.</p>`;
   return attemptWorkflowEmail(
     admin,
-    { booking_id: booking.id, event_type: 'request_approved' },
+    { booking_id: booking.id, event_type: 'payment_link', delivery_id: deliveryId },
     booking.customer_email,
-    `Your Taroha request is approved · ${booking.reference_id}`,
-    emailShell('Your request is approved', content),
+    `Your Taroha payment link · ${booking.reference_id}`,
+    emailShell('Your payment instructions', content),
     `Hello ${booking.customer_name}, your booking ${booking.reference_id} is approved. Pay ₹${Number(booking.total_amount).toLocaleString('en-IN')} at ${link} before ${deadline}. Your booking is confirmed after payment verification.`,
   );
+}
+
+async function sendAdminTrackedEmail(
+  admin: ReturnType<typeof serviceClient>,
+  booking: { id: string; reference_id: string; customer_name: string; customer_email: string },
+  eventType: 'request_rejected' | 'payment_verified',
+  paymentId: string | null,
+  subject: string,
+  html: string,
+  text: string,
+) {
+  const { data, error } = await admin.rpc('claim_workflow_email_attempt', {
+    p_booking_id: booking.id,
+    p_event_type: eventType,
+    p_request_id: crypto.randomUUID(),
+    p_allow_resend: false,
+    p_payment_id: paymentId,
+  });
+  if (error) return `Email delivery could not be started: ${error.message}`;
+  const claim = Array.isArray(data) ? data[0] : data;
+  if (!isRecord(claim) || typeof claim.claimed !== 'boolean'
+    || typeof claim.event_id !== 'string' || typeof claim.status !== 'string') {
+    return 'Email delivery status could not be confirmed.';
+  }
+  if (!claim.claimed) {
+    if (claim.status === 'sent') return '';
+    return typeof claim.last_error === 'string' && claim.last_error
+      ? claim.last_error
+      : claim.status === 'uncertain'
+        ? 'Email delivery status is uncertain. Check with the customer before resending.'
+        : 'Email delivery is already in progress.';
+  }
+  const sendError = await attemptWorkflowEmail(
+    admin,
+    { booking_id: booking.id, payment_id: paymentId, event_type: eventType, delivery_id: claim.event_id },
+    booking.customer_email,
+    subject,
+    html,
+    text,
+  );
+  const { data: delivery, error: deliveryError } = await admin
+    .from('workflow_email_events')
+    .select('status, last_error')
+    .eq('id', claim.event_id)
+    .single();
+  if (deliveryError) return sendError || 'Email delivery may have succeeded, but its status could not be confirmed.';
+  return delivery.status === 'sent' ? '' : sendError || delivery.last_error || 'Email delivery did not complete.';
 }
 
 function requireText(value: unknown, label: string, maximum = 1000) {
@@ -165,12 +229,14 @@ Deno.serve(async (request) => {
   } });
   if (request.method !== 'POST') return jsonResponse(405, { error: 'Use POST for this endpoint.' });
 
+  let actionName = 'unknown';
   try {
     const admin = serviceClient();
     const contentType = request.headers.get('Content-Type') ?? '';
     if (contentType.includes('multipart/form-data')) {
       const form = await request.formData();
       const action = form.get('action');
+      if (typeof action === 'string') actionName = action;
       if (action === 'submit_payment') {
         const token = requireText(form.get('token'), 'Payment link');
         const utr = requireText(form.get('utr_reference'), 'UTR/reference', 100);
@@ -269,6 +335,7 @@ Deno.serve(async (request) => {
     const body: unknown = await request.json();
     if (!isRecord(body) || !isString(body.action)) return jsonResponse(400, { error: 'A valid action is required.' });
     const action = body.action;
+    actionName = action;
 
     if (action === 'payment_details') {
       if (!isString(body.token)) return jsonResponse(400, { error: 'The payment link is invalid or expired.' });
@@ -357,11 +424,11 @@ Deno.serve(async (request) => {
       return jsonResponse(200, { ok: true });
     }
 
-    if (action === 'admin_approve_request' || action === 'admin_resend_approval') {
+    if (action === 'admin_approve_request') {
       const bookingId = requireText(body.booking_id, 'Booking ID', 80);
-      const { data: booking, error: bookingError } = await admin
+      const { error: bookingError } = await admin
         .from('bookings')
-        .select('id, reference_id, customer_name, customer_email, total_amount, status, reservation_expires_at')
+        .select('id, reference_id, status')
         .eq('id', bookingId)
         .single();
       if (bookingError) throw new Error(`Booking could not be loaded: ${bookingError.message}`);
@@ -369,44 +436,130 @@ Deno.serve(async (request) => {
         .from('business_settings').select('value').eq('key', 'payments').maybeSingle();
       if (settingError) throw new Error(`Payment settings could not be loaded: ${settingError.message}`);
       const settingValue = isRecord(setting?.value) ? setting.value : {};
-      if (typeof settingValue.upi_id !== 'string' || !settingValue.upi_id.trim()) {
-        throw new Error('Configure the real UPI ID in Admin → Payment setup before sending a payment link.');
-      }
       const token = createPaymentToken();
       const tokenHash = await hashToken(token);
-      const link = paymentPageUrl(token);
-      let expiresAt: string;
-      if (action === 'admin_approve_request') {
-        const hours = Number(settingValue.payment_expiry_hours);
-        const validHours = Number.isInteger(hours) && hours >= 1 && hours <= 720 ? hours : 24;
-        expiresAt = new Date(Date.now() + validHours * 60 * 60 * 1000).toISOString();
-        const { error } = await admin.rpc('admin_approve_booking_request', {
-          p_booking_id: bookingId,
-          p_token_hash: tokenHash,
-          p_expires_at: expiresAt,
-          p_approval_note: typeof body.note === 'string' ? body.note.trim().slice(0, 1000) || null : null,
-        });
-        if (error) throw new Error(error.message);
-      } else {
-        if (typeof booking.reservation_expires_at !== 'string') throw new Error('This booking has no active payment deadline.');
-        expiresAt = booking.reservation_expires_at;
-        const { error } = await admin.rpc('rotate_booking_payment_link', {
-          p_booking_id: bookingId,
-          p_token_hash: tokenHash,
-        });
-        if (error) throw new Error(error.message);
+      const hours = Number(settingValue.payment_expiry_hours);
+      const validHours = Number.isInteger(hours) && hours >= 1 && hours <= 720 ? hours : 24;
+      const expiresAt = new Date(Date.now() + validHours * 60 * 60 * 1000).toISOString();
+      const { error } = await admin.rpc('admin_approve_booking_request', {
+        p_booking_id: bookingId,
+        p_token_hash: tokenHash,
+        p_expires_at: expiresAt,
+        p_approval_note: typeof body.note === 'string' ? body.note.trim().slice(0, 1000) || null : null,
+      });
+      if (error) throw new Error(error.message);
+      return jsonResponse(200, {
+        ok: true,
+        expires_at: expiresAt,
+        approval_email_status: 'pending',
+        payment_link_status: 'pending',
+      });
+    }
+
+    if (
+      action === 'admin_send_approval_email'
+      || action === 'admin_send_payment_link'
+      || action === 'admin_resend_approval'
+    ) {
+      const bookingId = requireText(body.booking_id, 'Booking ID', 80);
+      const requestId = requireText(body.request_id, 'Delivery request ID', 80);
+      if (!/^[0-9a-f]{8}-[0-9a-f]{4}-[1-8][0-9a-f]{3}-[89ab][0-9a-f]{3}-[0-9a-f]{12}$/i.test(requestId)) {
+        throw new Error('The delivery request ID is invalid. Refresh the dashboard and try again.');
       }
-      let emailError = '';
-      try {
-        emailError = await sendApprovalEmail(admin, booking, link, expiresAt);
-      } catch (error) {
-        emailError = `The booking was approved, but the payment link email could not be sent: ${error instanceof Error ? error.message : 'email delivery failed.'}`;
+      const isPaymentLink = action !== 'admin_send_approval_email';
+      const eventType = isPaymentLink ? 'payment_link' : 'request_approved';
+      const { data: booking, error: bookingError } = await admin
+        .from('bookings')
+        .select('id, reference_id, customer_name, customer_email, total_amount, status, reservation_expires_at')
+        .eq('id', bookingId)
+        .single();
+      if (bookingError) throw new Error(`Booking could not be loaded: ${bookingError.message}`);
+      const resend = body.resend === true || action === 'admin_resend_approval';
+      let link = '';
+      let token = '';
+      const expiresAt = booking.reservation_expires_at;
+      if (isPaymentLink) {
+        if (booking.status !== 'awaiting_payment') {
+          throw new Error('A payment link is available only for a booking awaiting payment.');
+        }
+        if (typeof expiresAt !== 'string' || Date.parse(expiresAt) <= Date.now()) {
+          throw new Error('This booking has no active payment deadline. Reopen or reapprove it before sending a payment link.');
+        }
+        const { data: setting, error: settingError } = await admin
+          .from('business_settings').select('value').eq('key', 'payments').maybeSingle();
+        if (settingError) throw new Error(`Payment settings could not be loaded: ${settingError.message}`);
+        const settingValue = isRecord(setting?.value) ? setting.value : {};
+        if (typeof settingValue.upi_id !== 'string' || !settingValue.upi_id.trim()) {
+          throw new Error('Configure the real UPI ID in Admin → Payment setup before sending a payment link.');
+        }
+        token = createPaymentToken();
+        link = paymentPageUrl(token);
+      } else if (!['awaiting_payment', 'payment_submitted', 'confirmed', 'completed'].includes(booking.status)) {
+        throw new Error('Approve the booking before sending its approval email.');
+      }
+
+      const { data: claimData, error: claimError } = await admin.rpc('claim_workflow_email_attempt', {
+        p_booking_id: bookingId,
+        p_event_type: eventType,
+        p_request_id: requestId,
+        p_allow_resend: resend,
+      });
+      if (claimError) throw new Error(claimError.message);
+      const claim = Array.isArray(claimData) ? claimData[0] : claimData;
+      if (!isRecord(claim) || typeof claim.claimed !== 'boolean'
+        || typeof claim.event_id !== 'string' || typeof claim.status !== 'string') {
+        throw new Error('The delivery status could not be confirmed. Refresh before retrying.');
+      }
+      if (!claim.claimed) {
+        if (claim.status === 'sent') {
+          return jsonResponse(200, {
+            ok: true, delivery_status: 'sent', delivered_at: claim.delivered_at ?? null,
+            already_sent: true, email_error: null,
+          });
+        }
+        if (claim.status === 'failed') {
+          return jsonResponse(200, {
+            ok: true, delivery_status: 'failed', delivered_at: null,
+            email_error: typeof claim.last_error === 'string' ? claim.last_error : 'Email delivery failed. Retry the send.',
+          });
+        }
+        const statusMessage = claim.status === 'uncertain'
+          ? 'The previous email delivery is uncertain. Check with the customer before intentionally resending.'
+          : 'A delivery attempt is already in progress. Refresh its status before trying again.';
+        throw new Error(statusMessage);
+      }
+
+      if (isPaymentLink) {
+        const tokenHash = await hashToken(token);
+        const { error: rotationError } = await admin.rpc('rotate_booking_payment_link', {
+          p_booking_id: bookingId,
+          p_token_hash: tokenHash,
+        });
+        if (rotationError) {
+          await admin.from('workflow_email_events').update({ status: 'failed', last_error: rotationError.message }).eq('id', claim.event_id);
+          throw new Error(rotationError.message);
+        }
+      }
+
+      const emailError = isPaymentLink
+        ? await sendPaymentLinkEmail(admin, booking, link, expiresAt as string, claim.event_id)
+        : await sendApprovalEmail(admin, booking, claim.event_id);
+      const { data: delivery, error: deliveryError } = await admin
+        .from('workflow_email_events')
+        .select('status, last_error, delivered_at')
+        .eq('id', claim.event_id)
+        .single();
+      if (deliveryError) {
+        return jsonResponse(200, {
+          ok: true, delivery_status: 'uncertain', delivered_at: null,
+          email_error: 'The message may have been sent, but its delivery status could not be saved. Check before resending.',
+        });
       }
       return jsonResponse(200, {
         ok: true,
-        email_sent: !emailError,
-        email_error: emailError || null,
-        expires_at: expiresAt,
+        delivery_status: delivery.status,
+        delivered_at: delivery.delivered_at,
+        email_error: emailError || delivery.last_error || null,
       });
     }
 
@@ -426,10 +579,11 @@ Deno.serve(async (request) => {
       if (bookingError) {
         return jsonResponse(200, { ok: true, email_sent: false, email_error: `Request was rejected, but its email details could not be loaded: ${bookingError.message}` });
       }
-      const emailError = await attemptWorkflowEmail(
+      const emailError = await sendAdminTrackedEmail(
         admin,
-        { booking_id: booking.id, event_type: 'request_rejected' },
-        booking.customer_email,
+        booking,
+        'request_rejected',
+        null,
         `Booking request update · ${booking.reference_id}`,
         emailShell('An update on your request', `<p>Hello ${escapeHtml(booking.customer_name)},</p><p>We are unable to approve booking request <strong>${escapeHtml(booking.reference_id)}</strong> at this time.</p>${reason ? `<p>${escapeHtml(reason)}</p>` : ''}<p>Please contact Taroha if you would like help with another date.</p>`),
         `We are unable to approve booking request ${booking.reference_id} at this time.${reason ? ` ${reason}` : ''}`,
@@ -562,10 +716,11 @@ Deno.serve(async (request) => {
         : 'Your reading is reserved. We look forward to welcoming you to TAROHA.';
       const confirmationHtml = `<p>Hello ${escapeHtml(customerName)},</p><p>Wonderful news! Your payment has been verified, and your tarot reading is officially booked.</p><h2>YOUR BOOKING DETAILS</h2><ul><li><strong>Booking ID:</strong> ${escapeHtml(bookingId)}</li><li><strong>Reading:</strong><ul>${readingDetailsHtml}</ul></li><li><strong>Date:</strong> ${escapeHtml(appointmentDate)}</li></ul><p>${confirmationMessage}</p>`;
       const confirmationText = `TAROHA\n\nHello ${customerName},\n\nWonderful news! Your payment has been verified, and your tarot reading is officially booked.\n\nYOUR BOOKING DETAILS\n\nBooking ID: ${bookingId}\nReading:\n${readingDetailsText}\nDate: ${appointmentDate}\n\n${confirmationMessage}\n\nWith care,\nTeam TAROHA`;
-      const emailError = await attemptWorkflowEmail(
+      const emailError = await sendAdminTrackedEmail(
         admin,
-        { booking_id: booking.id, payment_id: paymentId, event_type: 'payment_verified' },
-        booking.customer_email,
+        booking,
+        'payment_verified',
+        paymentId,
         'Your TAROHA Reading is Confirmed ✨',
         emailShell('Your booking is confirmed! ✨', confirmationHtml, 'Team TAROHA', 'TAROHA'),
         confirmationText,
@@ -605,6 +760,7 @@ Deno.serve(async (request) => {
     return jsonResponse(400, { error: 'Unsupported action.' });
   } catch (error) {
     const message = errorMessage(error);
+    console.error(`[booking-workflow] action=${actionName} failed: ${message}`);
     const status = /restricted|administrator access/i.test(message) ? 403 : /sign in|administrator account/i.test(message) ? 401 : 400;
     return jsonResponse(status, { error: message });
   }
