@@ -380,34 +380,28 @@ Deno.serve(async (request) => {
         const hours = Number(settingValue.payment_expiry_hours);
         const validHours = Number.isInteger(hours) && hours >= 1 && hours <= 720 ? hours : 24;
         expiresAt = new Date(Date.now() + validHours * 60 * 60 * 1000).toISOString();
-        const { data, error } = await admin.rpc('admin_approve_booking_request', {
+        const { error } = await admin.rpc('admin_approve_booking_request', {
           p_booking_id: bookingId,
           p_token_hash: tokenHash,
           p_expires_at: expiresAt,
           p_approval_note: typeof body.note === 'string' ? body.note.trim().slice(0, 1000) || null : null,
         });
         if (error) throw new Error(error.message);
-        const approval = Array.isArray(data) ? data[0] : data;
-        if (!isRecord(approval) || approval.reference_id !== booking.reference_id || !isString(approval.expires_at)
-          || !Number.isFinite(Date.parse(approval.expires_at))) {
-          throw new Error('The request was approved, but its payment-link details could not be confirmed. Refresh the booking and resend the link.');
-        }
-        expiresAt = approval.expires_at;
       } else {
         if (typeof booking.reservation_expires_at !== 'string') throw new Error('This booking has no active payment deadline.');
-        const { data, error } = await admin.rpc('rotate_booking_payment_link', {
+        expiresAt = booking.reservation_expires_at;
+        const { error } = await admin.rpc('rotate_booking_payment_link', {
           p_booking_id: bookingId,
           p_token_hash: tokenHash,
         });
         if (error) throw new Error(error.message);
-        const rotation = Array.isArray(data) ? data[0] : data;
-        if (!isRecord(rotation) || rotation.reference_id !== booking.reference_id || !isString(rotation.expires_at)
-          || !Number.isFinite(Date.parse(rotation.expires_at))) {
-          throw new Error('The payment link was rotated, but its details could not be confirmed. Refresh the booking and resend the link.');
-        }
-        expiresAt = rotation.expires_at;
       }
-      const emailError = await sendApprovalEmail(admin, booking, link, expiresAt);
+      let emailError = '';
+      try {
+        emailError = await sendApprovalEmail(admin, booking, link, expiresAt);
+      } catch (error) {
+        emailError = `The booking was approved, but the payment link email could not be sent: ${error instanceof Error ? error.message : 'email delivery failed.'}`;
+      }
       return jsonResponse(200, {
         ok: true,
         email_sent: !emailError,
